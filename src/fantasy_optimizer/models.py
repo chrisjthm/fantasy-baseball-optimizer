@@ -1,0 +1,36 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+HITTER_CATEGORIES = ("R", "2B", "3B", "HR", "RBI", "SB", "BB", "AVG")
+COUNTING_CATEGORIES = ("R", "2B", "3B", "HR", "RBI", "SB", "BB")
+
+
+@dataclass(frozen=True)
+class PlayerProjection:
+    name: str
+    normalized_name: str
+    team: str
+    eligible_positions: tuple[str, ...]
+    pa: float
+    ab: float
+    hits: float
+    stats: dict[str, float]
+    source: str
+
+
+@dataclass(frozen=True)
+class LineupEntry:
+    slot: str
+    player: PlayerProjection
+
+
+@dataclass(frozen=True)
+class Recommendation:
+    add: PlayerProjection
+    drop: PlayerProjection
+    slot: str
+    score: float
+    new_totals: dict[str, float]
+    deltas: dict[str, float]

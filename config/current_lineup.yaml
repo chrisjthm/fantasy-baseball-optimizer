@@ -1,0 +1,20 @@
+slots:
+  - C
+  - 1B
+  - 2B
+  - 3B
+  - SS
+  - LF
+  - CF
+  - RF
+  - UTIL
+starters:
+  C: Ivan Herrera
+  1B: Vladimir Guerrero Jr.
+  2B: Marcus Semien
+  3B: Jazz Chisholm Jr.
+  SS: Mookie Betts
+  LF: Steven Kwan
+  CF: Chandler Simpson
+  RF: Andy Pages
+  UTIL: Bryce Harper
