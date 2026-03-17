@@ -46,21 +46,26 @@ def format_player_table(rows: list[dict[str, float | str]]) -> str:
 
 def format_recommendations(recommendations: list[Recommendation], limit: int) -> str:
     if not recommendations:
-        return "No beneficial legal one-player replacements found in the current candidate pool."
+        return "No beneficial recommendations found in the current candidate pool."
     header = (
-        f"{'Rank':<5} {'Add':<24} {'Drop':<24} {'Slot':<5} {'Score':>8} "
+        f"{'Rank':<5} {'Add':<28} {'Drop':<28} {'Slots':<10} {'Score':>8} "
         f"{'R':>6} {'2B':>6} {'3B':>6} {'HR':>6} {'RBI':>6} {'SB':>6} {'BB':>6} {'AVG':>8}"
     )
     lines = [header, "-" * len(header)]
     for index, recommendation in enumerate(recommendations[:limit], start=1):
+        add_names = ", ".join(player.name for player in recommendation.added)
+        drop_names = ", ".join(player.name for player in recommendation.removed)
+        slots = ", ".join(recommendation.slots)
         lines.append(
-            f"{index:<5} {recommendation.add.name[:24]:<24} {recommendation.drop.name[:24]:<24} "
-            f"{recommendation.slot:<5} {recommendation.score:>8.4f} "
+            f"{index:<5} {add_names[:28]:<28} {drop_names[:28]:<28} {slots[:10]:<10} {recommendation.score:>8.4f} "
             f"{recommendation.deltas['R']:>6.1f} {recommendation.deltas['2B']:>6.1f} "
-            f"{recommendation.deltas['3B']:>6.1f} "
-            f"{recommendation.deltas['HR']:>6.1f} {recommendation.deltas['RBI']:>6.1f} "
-            f"{recommendation.deltas['SB']:>6.1f} {recommendation.deltas['BB']:>6.1f} "
-            f"{recommendation.deltas['AVG']:>8.3f}"
+            f"{recommendation.deltas['3B']:>6.1f} {recommendation.deltas['HR']:>6.1f} "
+            f"{recommendation.deltas['RBI']:>6.1f} {recommendation.deltas['SB']:>6.1f} "
+            f"{recommendation.deltas['BB']:>6.1f} {recommendation.deltas['AVG']:>8.3f}"
+        )
+        lines.append(
+            f"      Bench: {', '.join(player.name for player in recommendation.benched) or '-'} | "
+            f"Lineup: {', '.join(f'{entry.slot}:{entry.player.name}' for entry in recommendation.lineup)}"
         )
     return "\n".join(lines)
 
@@ -70,17 +75,67 @@ def export_recommendations_csv(path: str | Path, recommendations: list[Recommend
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["add", "drop", "slot", "score", *HITTER_CATEGORIES])
+        writer.writerow(["add", "drop", "slots", "score", "objective_mode", "bench", "lineup", *HITTER_CATEGORIES])
         for recommendation in recommendations:
             writer.writerow(
                 [
-                    recommendation.add.name,
-                    recommendation.drop.name,
-                    recommendation.slot,
+                    ", ".join(player.name for player in recommendation.added),
+                    ", ".join(player.name for player in recommendation.removed),
+                    ", ".join(recommendation.slots),
                     f"{recommendation.score:.6f}",
+                    recommendation.objective_mode,
+                    ", ".join(player.name for player in recommendation.benched),
+                    " | ".join(f"{entry.slot}:{entry.player.name}" for entry in recommendation.lineup),
                     *(_format_value(category, recommendation.deltas[category]) for category in HITTER_CATEGORIES),
                 ]
             )
+
+
+def export_markdown_report(
+    path: str | Path,
+    *,
+    current_totals: dict[str, float],
+    current_lineup_rows: list[dict[str, float | str]],
+    category_summary: str,
+    positional_bottlenecks: list[str],
+    one_player: list[Recommendation],
+    two_player: list[Recommendation],
+) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# Fantasy Baseball Optimizer Report",
+        "",
+        "## Baseline Totals",
+        "",
+        "```text",
+        format_totals_table(current_totals),
+        category_summary,
+        "```",
+        "",
+        "## Current Lineup",
+        "",
+        "```text",
+        format_player_table(current_lineup_rows),
+        "```",
+        "",
+        "## Positional Bottlenecks",
+        "",
+        *[f"- {message}" for message in positional_bottlenecks],
+        "",
+        "## Best One-Player Upgrades",
+        "",
+        "```text",
+        format_recommendations(one_player, 10),
+        "```",
+        "",
+        "## Best Two-Player Upgrades",
+        "",
+        "```text",
+        format_recommendations(two_player, 10),
+        "```",
+    ]
+    destination.write_text("\n".join(lines), encoding="utf-8")
 
 
 def _format_value(category: str, value: float) -> str:

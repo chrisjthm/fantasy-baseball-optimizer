@@ -27,10 +27,30 @@ class LineupEntry:
 
 
 @dataclass(frozen=True)
+class ObjectiveConfig:
+    mode: str
+    weights: dict[str, float]
+    targets: dict[str, float]
+
+
+@dataclass(frozen=True)
+class CandidateFilterConfig:
+    source: str
+    min_pa: float
+    positions: tuple[str, ...]
+    allow: tuple[str, ...]
+    block: tuple[str, ...]
+    limit: int | None
+
+
+@dataclass(frozen=True)
 class Recommendation:
-    add: PlayerProjection
-    drop: PlayerProjection
-    slot: str
+    added: tuple[PlayerProjection, ...]
+    removed: tuple[PlayerProjection, ...]
+    slots: tuple[str, ...]
     score: float
     new_totals: dict[str, float]
     deltas: dict[str, float]
+    lineup: tuple[LineupEntry, ...]
+    benched: tuple[PlayerProjection, ...]
+    objective_mode: str

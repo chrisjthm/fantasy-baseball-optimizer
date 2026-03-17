@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from fantasy_optimizer.models import COUNTING_CATEGORIES, HITTER_CATEGORIES, PlayerProjection
+from fantasy_optimizer.models import CandidateFilterConfig, COUNTING_CATEGORIES, HITTER_CATEGORIES, ObjectiveConfig, PlayerProjection
 
 
 class DataValidationError(ValueError):
@@ -37,6 +37,13 @@ def normalize_name(value: str) -> str:
     normalized = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
     cleaned = "".join(ch for ch in normalized.lower() if ch.isalnum())
     return cleaned
+
+
+def resolve_name(value: str, aliases: dict[str, str] | None = None) -> str:
+    normalized = normalize_name(value)
+    if aliases and normalized in aliases:
+        return aliases[normalized]
+    return normalized
 
 
 def parse_positions(value: str) -> tuple[str, ...]:
@@ -77,7 +84,7 @@ def _pick_column(fieldnames: list[str], aliases: set[str], required: bool = True
     return None
 
 
-def load_roster_positions(path: str | Path) -> dict[str, tuple[str, ...]]:
+def load_roster_positions(path: str | Path, aliases: dict[str, str] | None = None) -> dict[str, tuple[str, ...]]:
     rows = _read_rows(path)
     if not rows:
         return {}
@@ -91,8 +98,27 @@ def load_roster_positions(path: str | Path) -> dict[str, tuple[str, ...]]:
         positions = parse_positions(row.get(positions_column, ""))
         if not name or not positions:
             continue
-        positions_by_name[normalize_name(name)] = positions
+        positions_by_name[resolve_name(name, aliases)] = positions
     return positions_by_name
+
+
+def load_name_aliases(path: str | Path | None) -> dict[str, str]:
+    if not path:
+        return {}
+    with Path(path).open(encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    if not isinstance(data, dict):
+        raise DataValidationError("Alias config must be a mapping of alternate name to canonical name.")
+    return {normalize_name(alias): normalize_name(canonical) for alias, canonical in data.items()}
+
+
+def load_name_list(path: str | Path, aliases: dict[str, str] | None = None) -> set[str]:
+    rows = _read_rows(path)
+    if not rows:
+        return set()
+    fieldnames = list(rows[0].keys())
+    name_column = _pick_column(fieldnames, NAME_ALIASES)
+    return {resolve_name((row.get(name_column) or "").strip(), aliases) for row in rows if (row.get(name_column) or "").strip()}
 
 
 def load_hitter_projections(
@@ -100,6 +126,7 @@ def load_hitter_projections(
     *,
     source: str,
     fallback_positions: dict[str, tuple[str, ...]] | None = None,
+    aliases: dict[str, str] | None = None,
 ) -> dict[str, PlayerProjection]:
     rows = _read_rows(path)
     if not rows:
@@ -117,7 +144,7 @@ def load_hitter_projections(
         if not raw_name:
             continue
 
-        normalized_name = normalize_name(raw_name)
+        normalized_name = resolve_name(raw_name, aliases)
         raw_positions = row.get(positions_column, "") if positions_column else ""
         positions = parse_positions(raw_positions)
         if not positions and fallback_positions:
@@ -176,7 +203,7 @@ def load_lineup_config(path: str | Path) -> tuple[list[str], dict[str, str]]:
     return normalized_slots, lineup
 
 
-def load_weights(path: str | Path) -> dict[str, float]:
+def load_objective_config(path: str | Path) -> ObjectiveConfig:
     with Path(path).open(encoding="utf-8") as handle:
         data = yaml.safe_load(handle)
     if not isinstance(data, dict) or "weights" not in data or not isinstance(data["weights"], dict):
@@ -185,7 +212,40 @@ def load_weights(path: str | Path) -> dict[str, float]:
     weights = {}
     for category in HITTER_CATEGORIES:
         weights[category] = float(data["weights"].get(category, 1.0))
-    return weights
+    targets = {}
+    if "targets" in data:
+        if not isinstance(data["targets"], dict):
+            raise DataValidationError("Objective targets must be a mapping when provided.")
+        for category in HITTER_CATEGORIES:
+            if category in data["targets"]:
+                targets[category] = float(data["targets"][category])
+    mode = str(data.get("mode", "raw_gain")).strip().lower()
+    return ObjectiveConfig(mode=mode, weights=weights, targets=targets)
+
+
+def load_candidate_filter_config(path: str | Path | None) -> CandidateFilterConfig:
+    if not path:
+        return CandidateFilterConfig(source="all", min_pa=0.0, positions=(), allow=(), block=(), limit=None)
+    with Path(path).open(encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    if not isinstance(data, dict):
+        raise DataValidationError("Candidate config must be a mapping.")
+    positions = tuple(str(position).strip().upper() for position in data.get("positions", []))
+    allow = tuple(normalize_name(name) for name in data.get("allow", []))
+    block = tuple(normalize_name(name) for name in data.get("block", []))
+    limit = data.get("limit")
+    return CandidateFilterConfig(
+        source=str(data.get("source", "all")).strip().lower(),
+        min_pa=float(data.get("min_pa", 0.0)),
+        positions=positions,
+        allow=allow,
+        block=block,
+        limit=int(limit) if limit is not None else None,
+    )
+
+
+def load_weights(path: str | Path) -> dict[str, float]:
+    return load_objective_config(path).weights
 
 
 def _parse_float(value: str | None) -> float:

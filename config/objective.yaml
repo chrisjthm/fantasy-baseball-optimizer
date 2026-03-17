@@ -1,3 +1,4 @@
+mode: raw_gain
 weights:
   R: 1.0
   2B: 1.0

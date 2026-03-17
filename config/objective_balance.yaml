@@ -1,0 +1,10 @@
+mode: balance
+weights:
+  R: 1.0
+  2B: 1.0
+  3B: 1.0
+  HR: 1.0
+  RBI: 1.0
+  SB: 1.0
+  BB: 1.0
+  AVG: 1.0
