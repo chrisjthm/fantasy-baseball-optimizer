@@ -7,7 +7,7 @@ name = "fantasy-baseball-optimizer"
 version = "0.1.0"
 description = "Local fantasy baseball lineup optimizer MVP"
 requires-python = ">=3.11"
-dependencies = ["PyYAML>=6.0"]
+dependencies = ["PyYAML>=6.0", "playwright>=1.49", "streamlit>=1.41"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

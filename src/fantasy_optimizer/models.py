@@ -5,6 +5,9 @@ from dataclasses import dataclass
 
 HITTER_CATEGORIES = ("R", "2B", "3B", "HR", "RBI", "SB", "BB", "AVG")
 COUNTING_CATEGORIES = ("R", "2B", "3B", "HR", "RBI", "SB", "BB")
+PITCHER_CATEGORIES = ("W", "SV", "HLD", "K", "QS", "ERA", "WHIP")
+PITCHER_COUNTING_CATEGORIES = ("W", "SV", "HLD", "K", "QS")
+PITCHER_NEGATIVE_CATEGORIES = ("ERA", "WHIP")
 
 
 @dataclass(frozen=True)
@@ -16,6 +19,19 @@ class PlayerProjection:
     pa: float
     ab: float
     hits: float
+    stats: dict[str, float]
+    source: str
+
+
+@dataclass(frozen=True)
+class PitcherProjection:
+    name: str
+    normalized_name: str
+    team: str
+    eligible_positions: tuple[str, ...]
+    ip: float
+    earned_runs: float
+    baserunners: float
     stats: dict[str, float]
     source: str
 

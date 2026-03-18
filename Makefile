@@ -1,6 +1,6 @@
 PYTHONPATH=src
 
-.PHONY: test run run-phase2
+.PHONY: test run run-phase2 ui desktop desktop-build
 
 test:
 	PYTHONPATH=$(PYTHONPATH) pytest -q
@@ -24,3 +24,12 @@ run-phase2:
 		--auto-best-lineup \
 		--top-n 10 \
 		--two-player-limit 30
+
+ui:
+	PYTHONPATH=$(PYTHONPATH) streamlit run app.py
+
+desktop:
+	PYTHONPATH=$(PYTHONPATH) python3 desktop_app.py
+
+desktop-build:
+	zsh scripts/build_macos_app.sh

@@ -1,4 +1,5 @@
-slots:
+hitters:
+  slots:
   - C
   - 1B
   - 2B
@@ -8,13 +9,51 @@ slots:
   - CF
   - RF
   - UTIL
-starters:
-  C: Ivan Herrera
-  1B: Vladimir Guerrero Jr.
-  2B: Marcus Semien
-  3B: Jazz Chisholm Jr.
-  SS: Mookie Betts
-  LF: Steven Kwan
-  CF: Chandler Simpson
-  RF: Andy Pages
-  UTIL: Bryce Harper
+  starters:
+    C: Iván Herrera
+    1B: Bryce Harper
+    2B: Marcus Semien
+    3B: Jazz Chisholm Jr.
+    SS: Mookie Betts
+    LF: Steven Kwan
+    CF: Chandler Simpson
+    RF: Andy Pages
+    UTIL: Vladimir Guerrero Jr.
+  bench:
+  - Kyle Manzardo
+  - Luis Arraez
+  - Max Muncy
+  - Sean Murphy
+pitchers:
+  slots:
+  - SP1
+  - SP2
+  - SP3
+  - SP4
+  - SP5
+  - RP1
+  - RP2
+  - RP3
+  - RP4
+  - RP5
+  starters:
+    SP1: Brandon Woodruff
+    SP2: Edward Cabrera
+    SP3: Matthew Boyd
+    SP4: Reynaldo López
+    SP5: Zac Gallen
+    RP1: Braxton Ashcraft
+    RP2: Jeremiah Estrada
+    RP3: Luke Weaver
+    RP4: Matt Strahm
+    RP5: Ryan Helsley
+  bench:
+  - Calvin Faucher
+  - Clarke Schmidt
+  - J.T. Ginn
+  - Jared Jones
+  - Jason Alexander
+  - Joey Cantillo
+  - Landen Roupp
+  - Luis Gil
+  - Max Meyer

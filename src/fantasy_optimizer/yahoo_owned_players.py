@@ -137,12 +137,33 @@ def paginate_taken_players(
     page_size: int = 25,
     max_pages: int = 200,
 ) -> list[YahooOwnedPlayer]:
+    return paginate_taken_players_with_fetcher(
+        lambda url, headers, verify_ssl=True: fetch_yahoo_fantasy_xml(url, headers=headers, verify_ssl=verify_ssl),
+        base_url,
+        headers=headers,
+        verify_ssl=verify_ssl,
+        pos=pos,
+        page_size=page_size,
+        max_pages=max_pages,
+    )
+
+
+def paginate_taken_players_with_fetcher(
+    fetch_text,
+    base_url: str,
+    *,
+    headers: dict[str, str],
+    verify_ssl: bool,
+    pos: str,
+    page_size: int = 25,
+    max_pages: int = 200,
+) -> list[YahooOwnedPlayer]:
     seen_ids: set[str] = set()
     players: list[YahooOwnedPlayer] = []
 
     for page_index in range(max_pages):
         url = build_players_url(base_url, pos=pos, status="T", count=page_index * page_size)
-        payload = fetch_players_response_json(url, headers, verify_ssl=verify_ssl)
+        payload = json.loads(fetch_text(url, headers, verify_ssl=verify_ssl))
         batch = extract_players_from_response_json(payload)
         new_batch = [player for player in batch if player.player_id and player.player_id not in seen_ids]
         if not new_batch:

@@ -1,10 +1,22 @@
-mode: raw_gain
-weights:
-  R: 1.0
-  2B: 1.0
-  3B: 1.0
-  HR: 1.0
-  RBI: 1.0
-  SB: 1.0
-  BB: 1.0
-  AVG: 1.0
+hitters:
+  mode: raw_gain
+  weights:
+    R: 1.0
+    2B: 1.0
+    3B: 1.0
+    HR: 1.0
+    RBI: 1.0
+    SB: 1.0
+    BB: 1.0
+    AVG: 1.0
+
+pitchers:
+  mode: raw_gain
+  weights:
+    W: 1.0
+    SV: 1.0
+    HLD: 1.0
+    K: 1.0
+    QS: 1.0
+    ERA: 1.0
+    WHIP: 1.0

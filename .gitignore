@@ -1,1 +1,55 @@
+# OS/editor noise
+.DS_Store
+
+# Python caches and test artifacts
+__pycache__/
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local environments and packaging artifacts
+.venv/
+venv/
+ENV/
+env/
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# App/runtime output
+output/
+*.log
+
+# Local browser/session/runtime state
+.streamlit/
+
+# Personal or machine-specific config
+/config/current_lineup.yaml
+/config/derived_lineup.yaml
+/config/yahoo_browser.yaml
+
+# Generated or derived local data
+/all_taken_batters.tsv
+/all_taken_pitchers.tsv
+/all_taken_batters_response.json
+/current_team.tsv
+/league_settings.tsv
+/yahoo_position_eligibility.tsv
+/hitter_projections_*.tsv
+/pitcher_projections_*.tsv
+/watch_list_*.tsv
+/top_prospects.tsv
+
+# Keep intentional checked-in reference configs/examples
+!*.example
+!*.example.*
+!*.sample
+!*.sample.*
+!*.template
+!*.template.*
