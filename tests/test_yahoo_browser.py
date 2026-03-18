@@ -4,8 +4,8 @@ from pathlib import Path
 import yaml
 
 from fantasy_optimizer.yahoo_browser import (
-    PlaywrightYahooSession,
     YahooBrowserConfig,
+    YahooSessionError,
     bootstrap_yahoo_profile,
     build_eligibility_url,
     build_league_home_url,
@@ -181,7 +181,54 @@ def test_bootstrap_yahoo_profile_uses_dedicated_profile_path(tmp_path, monkeypat
     assert calls["opened"] is True
 
 
-def test_playwright_session_waits_for_manual_login_when_visible(tmp_path, monkeypatch):
+def test_bootstrap_yahoo_profile_launches_detached_browser_when_not_waiting(tmp_path, monkeypatch):
+    profile_dir = tmp_path / "optimizer-profile"
+    config = YahooBrowserConfig(
+        browser_family="chromium",
+        browser_channel="chrome",
+        user_data_dir=str(profile_dir),
+        profile_directory=None,
+        league_id="1225",
+        league_key=None,
+        team_name=None,
+        page_size=25,
+        max_pages=5,
+        verify_ssl=True,
+        headless=False,
+        eligibility_output=str(tmp_path / "eligibility.tsv"),
+        taken_batters_output=str(tmp_path / "batters.tsv"),
+        taken_pitchers_output=str(tmp_path / "pitchers.tsv"),
+        lineup_output=None,
+        league_settings_path="league_settings.tsv",
+        objective_path="config/objective.yaml",
+        hitter_projections_path="hitter_projections_thebatx.tsv",
+        pitcher_projections_path="pitcher_projections_atc.tsv",
+        aliases_path=None,
+        startup_timeout_ms=5000,
+    )
+    calls = {}
+
+    monkeypatch.setattr(
+        "fantasy_optimizer.yahoo_browser._browser_executable_path",
+        lambda _config: Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    )
+
+    def fake_popen(command, **kwargs):
+        calls["command"] = command
+        calls["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setattr("fantasy_optimizer.yahoo_browser.subprocess.Popen", fake_popen)
+
+    bootstrap_yahoo_profile(config, wait_for_confirmation=False)
+
+    assert profile_dir.exists()
+    assert calls["command"][0].endswith("Google Chrome")
+    assert any(str(profile_dir) in part for part in calls["command"])
+    assert calls["command"][-1].endswith("/b1/1225")
+
+
+def test_refresh_yahoo_data_fails_fast_when_profile_needs_login(tmp_path):
     config = YahooBrowserConfig(
         browser_family="chromium",
         browser_channel="chrome",
@@ -206,30 +253,22 @@ def test_playwright_session_waits_for_manual_login_when_visible(tmp_path, monkey
         startup_timeout_ms=5000,
     )
 
-    class FakePage:
-        def __init__(self):
-            self.calls = 0
-            self.brought_to_front = False
+    class FakeSession:
+        def __init__(self, _config):
+            pass
 
-        def goto(self, *_args, **_kwargs):
+        def __enter__(self):
+            raise YahooSessionError("Please run the Yahoo profile bootstrap/login step for this dedicated profile and retry.")
+
+        def __exit__(self, exc_type, exc, tb):
             return None
 
-        def bring_to_front(self):
-            self.brought_to_front = True
-
-        def content(self):
-            self.calls += 1
-            if self.calls == 1:
-                return "<html><title>Yahoo - login</title><form>sign in</form></html>"
-            return "<html><body>logged in</body></html>"
-
-    session = PlaywrightYahooSession(config)
-    fake_page = FakePage()
-    session._page = fake_page
-    monkeypatch.setattr("fantasy_optimizer.yahoo_browser.time.sleep", lambda _seconds: None)
-
-    assert session._wait_for_manual_login() is True
-    assert fake_page.brought_to_front is True
+    try:
+        refresh_yahoo_data(config, session_factory=FakeSession)
+    except YahooSessionError as exc:
+        assert "retry" in str(exc).lower()
+    else:
+        raise AssertionError("Expected YahooSessionError when the dedicated profile is not logged in.")
 
 
 def _players_json(name: str, player_id: str, mlb_team: str, positions: str, owner_team: str, owner_team_id: str) -> str:

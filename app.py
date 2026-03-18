@@ -452,16 +452,30 @@ def _yahoo_section() -> None:
         if st.button("Bootstrap/Login Yahoo Profile", use_container_width=True):
             _run_with_feedback(
                 "Dedicated Yahoo browser profile launched. Log in there if needed, then return here to refresh data.",
-                lambda: bootstrap_yahoo_login(RefreshRequest(config_path=YAHOO_CONFIG_PATH)),
+                lambda: bootstrap_yahoo_login(
+                    RefreshRequest(
+                        config_path=YAHOO_CONFIG_PATH,
+                        overrides={"wait_for_confirmation": False},
+                    )
+                ),
             )
     with button_mid:
         if st.button("Refresh Yahoo Data", use_container_width=True):
-            result = _run_with_feedback(
-                "Yahoo prerequisite files refreshed.",
-                lambda: refresh_yahoo_prereqs(RefreshRequest(config_path=YAHOO_CONFIG_PATH)),
-            )
-            if result is not None:
+            try:
+                with st.status("Starting Yahoo refresh...", expanded=True) as status:
+                    result = refresh_yahoo_prereqs(
+                        RefreshRequest(
+                            config_path=YAHOO_CONFIG_PATH,
+                            overrides={
+                                "progress_callback": lambda message: status.update(label=message, state="running"),
+                            },
+                        )
+                    )
+                    status.update(label="Yahoo prerequisite files refreshed.", state="complete")
+                st.success("Yahoo prerequisite files refreshed.")
                 st.session_state["refresh_result"] = result
+            except (DataValidationError, YahooSessionError, FangraphsScrapeError, FileNotFoundError, ValueError) as exc:
+                st.error(str(exc))
     with button_right:
         if st.button("Refresh FanGraphs Projections", use_container_width=True):
             result = _run_with_feedback(

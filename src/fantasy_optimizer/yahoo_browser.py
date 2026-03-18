@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import re
 import csv
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-import time
 
 import yaml
 
@@ -122,6 +123,7 @@ def refresh_yahoo_data(
     *,
     session_factory=None,
     lineup_populator=populate_lineup_config_for_team,
+    progress_callback=None,
 ) -> dict[str, str]:
     profile_path = Path(config.user_data_dir).expanduser()
     profile_path.mkdir(parents=True, exist_ok=True)
@@ -129,11 +131,14 @@ def refresh_yahoo_data(
         raise DataValidationError(f"Unsupported browser family for v1: {config.browser_family}")
 
     session_factory = session_factory or PlaywrightYahooSession
-    session = session_factory(config)
+    _report_progress(progress_callback, "Preparing Yahoo browser session...")
+    session = _build_session(session_factory, config, progress_callback, require_authenticated=True)
     outputs: dict[str, str] = {}
     try:
         with session:
+            _report_progress(progress_callback, "Opening Yahoo league session...")
             league_key = config.league_key or session.discover_league_key(config.league_id)
+            _report_progress(progress_callback, f"Fetching Yahoo position eligibility for league {league_key}...")
             eligibility_xml = session.fetch_text(
                 build_eligibility_url(league_key),
                 headers={"Accept": "application/xml,text/xml,*/*"},
@@ -144,6 +149,7 @@ def refresh_yahoo_data(
             write_position_tsv(config.eligibility_output, eligible_players)
             outputs["eligibility_output"] = config.eligibility_output
 
+            _report_progress(progress_callback, "Fetching Yahoo taken batters...")
             batters = paginate_taken_players_with_fetcher(
                 session.fetch_json_text,
                 build_players_base_url(config.league_id),
@@ -152,7 +158,9 @@ def refresh_yahoo_data(
                 pos="B",
                 page_size=config.page_size,
                 max_pages=config.max_pages,
+                progress_callback=progress_callback,
             )
+            _report_progress(progress_callback, "Fetching Yahoo taken pitchers...")
             pitchers = paginate_taken_players_with_fetcher(
                 session.fetch_json_text,
                 build_players_base_url(config.league_id),
@@ -161,6 +169,7 @@ def refresh_yahoo_data(
                 pos="P",
                 page_size=config.page_size,
                 max_pages=config.max_pages,
+                progress_callback=progress_callback,
             )
     except YahooSessionError:
         raise
@@ -173,6 +182,7 @@ def refresh_yahoo_data(
     outputs["taken_pitchers_output"] = config.taken_pitchers_output
 
     if config.team_name:
+        _report_progress(progress_callback, f"Regenerating lineup config for {config.team_name}...")
         lineup_populator(
             team_name=config.team_name,
             weights_config_path=config.objective_path,
@@ -187,6 +197,7 @@ def refresh_yahoo_data(
         )
         outputs["lineup_output"] = config.lineup_output or "config/current_lineup.yaml"
 
+    _report_progress(progress_callback, "Yahoo refresh complete.")
     return outputs
 
 
@@ -196,8 +207,12 @@ def bootstrap_yahoo_profile(config: YahooBrowserConfig, *, session_factory=None,
     if config.browser_family != "chromium":
         raise DataValidationError(f"Unsupported browser family for v1: {config.browser_family}")
 
+    if not wait_for_confirmation:
+        _launch_detached_browser_for_login(config)
+        return
+
     session_factory = session_factory or PlaywrightYahooSession
-    with session_factory(config) as session:
+    with _build_session(session_factory, config, None, require_authenticated=False) as session:
         session.open_login_ready_page()
         if wait_for_confirmation:
             input(
@@ -230,16 +245,16 @@ def discover_league_key_from_html(html: str, league_id: str) -> str | None:
 
 
 class PlaywrightYahooSession:
-    INTERACTIVE_LOGIN_TIMEOUT_S = 300.0
-    INTERACTIVE_LOGIN_POLL_S = 1.0
-
-    def __init__(self, config: YahooBrowserConfig) -> None:
+    def __init__(self, config: YahooBrowserConfig, progress_callback=None, require_authenticated: bool = True) -> None:
         self.config = config
+        self.progress_callback = progress_callback
+        self.require_authenticated = require_authenticated
         self._playwright = None
         self._context = None
         self._page = None
 
     def __enter__(self):
+        _report_progress(self.progress_callback, "Starting Playwright...")
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -252,21 +267,29 @@ class PlaywrightYahooSession:
         if browser_type is None:
             raise DataValidationError(f"Unsupported Playwright browser family: {self.config.browser_family}")
 
+        _report_progress(self.progress_callback, "Launching dedicated Yahoo browser profile...")
         launch_args = []
         if self.config.profile_directory:
             launch_args.append(f"--profile-directory={self.config.profile_directory}")
-        self._context = browser_type.launch_persistent_context(
-            user_data_dir=str(Path(self.config.user_data_dir).expanduser()),
-            channel=self.config.browser_channel,
-            headless=self.config.headless,
-            args=launch_args,
-        )
+        try:
+            self._context = browser_type.launch_persistent_context(
+                user_data_dir=str(Path(self.config.user_data_dir).expanduser()),
+                channel=self.config.browser_channel,
+                headless=self.config.headless,
+                args=launch_args,
+            )
+        except Exception as exc:
+            if "ProcessSingleton" in str(exc) or "SingletonLock" in str(exc):
+                raise YahooSessionError(_profile_in_use_message(self.config)) from exc
+            raise
         self._context.set_default_timeout(self.config.startup_timeout_ms)
         self._page = self._context.new_page()
+        _report_progress(self.progress_callback, "Opening Yahoo league page...")
         home_response = self._page.goto(build_league_home_url(self.config.league_id), wait_until="domcontentloaded")
         if home_response is None:
             raise YahooSessionError(_recovery_message("league home", self.config))
-        self._ensure_authenticated()
+        if self.require_authenticated:
+            self._ensure_authenticated()
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -307,35 +330,15 @@ class PlaywrightYahooSession:
         response = self._context.request.get(url, headers=headers or {})
         body = response.text()
         status = response.status
-        if status in {401, 403} or _looks_like_login_page(body):
-            if self._wait_for_manual_login():
-                response = self._context.request.get(url, headers=headers or {})
-                body = response.text()
-                status = response.status
-            if status in {401, 403} or _looks_like_login_page(body):
-                raise YahooSessionError(_recovery_message(url, self.config, status=status))
+        response_url = response.url
+        if status in {401, 403} or _looks_like_login_page(body, url=response_url):
+            raise YahooSessionError(_recovery_message(url, self.config, status=status))
         return FetchResult(status=status, body=body)
 
     def _ensure_authenticated(self) -> None:
-        if not _looks_like_login_page(self._page.content()):
+        if not _looks_like_login_page(self._page.content(), url=self._page.url):
             return
-        if not self._wait_for_manual_login():
-            raise YahooSessionError(_recovery_message("Yahoo login", self.config))
-
-    def _wait_for_manual_login(self) -> bool:
-        if self.config.headless:
-            return False
-        self.open_login_ready_page()
-        deadline = time.time() + self.INTERACTIVE_LOGIN_TIMEOUT_S
-        while time.time() < deadline:
-            try:
-                html = self._page.content()
-            except Exception:
-                html = ""
-            if html and not _looks_like_login_page(html):
-                return True
-            time.sleep(self.INTERACTIVE_LOGIN_POLL_S)
-        return False
+        raise YahooSessionError(_recovery_message("Yahoo login", self.config))
 
 
 def _nested_dict(value) -> dict[str, object]:
@@ -358,15 +361,28 @@ def _recovery_message(step: str, config: YahooBrowserConfig, *, status: int | No
     )
 
 
-def _looks_like_login_page(body: str) -> bool:
+def _profile_in_use_message(config: YahooBrowserConfig) -> str:
+    return (
+        f"The dedicated Yahoo browser profile is already in use: {config.user_data_dir}. "
+        "Close any Chrome windows using the optimizer's Yahoo profile, then retry. "
+        "If no such window is visible, quit Chrome completely once and try again."
+    )
+
+
+def _looks_like_login_page(body: str, *, url: str | None = None) -> bool:
+    lowered_url = (url or "").lower()
+    if "login.yahoo.com" in lowered_url or "challenge.yahoo.com" in lowered_url:
+        return True
     lowered = body.lower()
     return any(
         marker in lowered
         for marker in (
             "login.yahoo.com",
             "challenge.yahoo.com",
-            "sign in",
             "yahoo - login",
+            'name="username"',
+            'name="passwd"',
+            "yid=\"login",
         )
     )
 
@@ -377,3 +393,58 @@ def _write_tsv(path: str, rows: list[list[str]]) -> None:
     with output_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle, delimiter="\t")
         writer.writerows(rows)
+
+
+def _report_progress(progress_callback, message: str) -> None:
+    if progress_callback is not None:
+        progress_callback(message)
+
+
+def _build_session(session_factory, config: YahooBrowserConfig, progress_callback, require_authenticated: bool):
+    try:
+        return session_factory(
+            config,
+            progress_callback=progress_callback,
+            require_authenticated=require_authenticated,
+        )
+    except TypeError:
+        return session_factory(config)
+
+
+def _launch_detached_browser_for_login(config: YahooBrowserConfig) -> None:
+    executable = _browser_executable_path(config)
+    if executable is None:
+        raise YahooSessionError(
+            "Could not locate a supported Chromium browser executable for Yahoo bootstrap. "
+            "Please install Google Chrome or set browser.channel to a supported Chromium variant."
+        )
+
+    command = [
+        str(executable),
+        f"--user-data-dir={Path(config.user_data_dir).expanduser()}",
+    ]
+    if config.profile_directory:
+        command.append(f"--profile-directory={config.profile_directory}")
+    command.append(build_league_home_url(config.league_id))
+    subprocess.Popen(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _browser_executable_path(config: YahooBrowserConfig) -> Path | None:
+    channel = (config.browser_channel or "chrome").strip().lower()
+    candidates: list[Path] = []
+    if sys.platform == "darwin":
+        if channel == "chrome":
+            candidates.append(Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+        elif channel == "chromium":
+            candidates.append(Path("/Applications/Chromium.app/Contents/MacOS/Chromium"))
+        elif channel == "chrome-beta":
+            candidates.append(Path("/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta"))
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None

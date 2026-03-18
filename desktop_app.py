@@ -17,6 +17,7 @@ from fantasy_optimizer.desktop_runtime import (
     read_pid_metadata,
     seed_runtime_files,
     serve_streamlit_app,
+    stop_managed_instance,
     start_managed_server,
     streamlit_url,
     terminate_managed_process,
@@ -109,9 +110,7 @@ class DesktopLauncher:
         open_browser(self.url)
 
     def _on_close(self) -> None:
-        if self.started_process and self.process is not None:
-            terminate_managed_process(self.process.pid)
-            clear_pid_metadata(self.paths)
+        stop_managed_instance(self.paths)
         self.root.destroy()
 
 

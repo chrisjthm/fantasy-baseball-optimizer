@@ -205,6 +205,16 @@ def terminate_managed_process(pid: int, *, timeout_s: float = 5.0) -> None:
     os.kill(pid, signal.SIGKILL)
 
 
+def stop_managed_instance(paths: DesktopPaths) -> None:
+    metadata = read_pid_metadata(paths)
+    if not metadata:
+        return
+    pid = int(metadata.get("pid", 0))
+    if pid:
+        terminate_managed_process(pid)
+    clear_pid_metadata(paths)
+
+
 def cleanup_stale_instance(paths: DesktopPaths) -> None:
     metadata = read_pid_metadata(paths)
     if not metadata:

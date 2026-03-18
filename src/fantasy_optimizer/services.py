@@ -159,12 +159,14 @@ class AnalysisResult:
 
 def bootstrap_yahoo_login(request: RefreshRequest) -> None:
     config = load_yahoo_browser_config(request.config_path, request.overrides)
-    bootstrap_yahoo_profile(config)
+    wait_for_confirmation = bool(request.overrides.get("wait_for_confirmation", False))
+    bootstrap_yahoo_profile(config, wait_for_confirmation=wait_for_confirmation)
 
 
 def refresh_yahoo_prereqs(request: RefreshRequest) -> RefreshResult:
     config = load_yahoo_browser_config(request.config_path, request.overrides)
-    return RefreshResult(outputs=refresh_yahoo_data(config))
+    progress_callback = request.overrides.get("progress_callback")
+    return RefreshResult(outputs=refresh_yahoo_data(config, progress_callback=progress_callback))
 
 
 def refresh_projection_prereqs(request: ProjectionRefreshRequest) -> RefreshResult:

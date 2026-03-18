@@ -11,6 +11,7 @@ from fantasy_optimizer.desktop_runtime import (
     install_playwright_chromium,
     read_pid_metadata,
     seed_runtime_files,
+    stop_managed_instance,
     streamlit_health_url,
     streamlit_url,
     write_pid_metadata,
@@ -54,6 +55,20 @@ def test_pid_metadata_round_trip(tmp_path):
     assert metadata == {"pid": 12345, "port": 8765, "url": "http://127.0.0.1:8765"}
 
     clear_pid_metadata(paths)
+    assert read_pid_metadata(paths) is None
+
+
+def test_stop_managed_instance_terminates_pid_and_clears_metadata(tmp_path, monkeypatch):
+    paths = build_desktop_paths(tmp_path)
+    paths.runtime_root.mkdir(parents=True, exist_ok=True)
+    write_pid_metadata(paths, pid=4321, port=8765)
+    calls = []
+
+    monkeypatch.setattr("fantasy_optimizer.desktop_runtime.terminate_managed_process", lambda pid: calls.append(pid))
+
+    stop_managed_instance(paths)
+
+    assert calls == [4321]
     assert read_pid_metadata(paths) is None
 
 

@@ -157,16 +157,21 @@ def paginate_taken_players_with_fetcher(
     pos: str,
     page_size: int = 25,
     max_pages: int = 200,
+    progress_callback=None,
 ) -> list[YahooOwnedPlayer]:
     seen_ids: set[str] = set()
     players: list[YahooOwnedPlayer] = []
 
     for page_index in range(max_pages):
+        if progress_callback is not None:
+            progress_callback(f"Fetching Yahoo taken players: pos={pos}, page={page_index + 1}")
         url = build_players_url(base_url, pos=pos, status="T", count=page_index * page_size)
         payload = json.loads(fetch_text(url, headers, verify_ssl=verify_ssl))
         batch = extract_players_from_response_json(payload)
         new_batch = [player for player in batch if player.player_id and player.player_id not in seen_ids]
         if not new_batch:
+            if progress_callback is not None:
+                progress_callback(f"Finished Yahoo taken players: pos={pos}, total={len(players)}")
             break
         for player in new_batch:
             seen_ids.add(player.player_id)
