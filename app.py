@@ -20,6 +20,8 @@ from fantasy_optimizer.services import (
     LineupGenerationRequest,
     ProjectionRefreshRequest,
     RefreshRequest,
+    TransactionImpactResult,
+    analyze_transaction_impact,
     bootstrap_yahoo_login,
     generate_lineup_from_team,
     refresh_projection_prereqs,
@@ -59,6 +61,10 @@ def main() -> None:
         _yahoo_section()
     with top_right:
         _config_section()
+
+    st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
+
+    _transaction_impact_section()
 
     st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
 
@@ -644,6 +650,25 @@ def _analysis_section() -> None:
     st.markdown("</div>", unsafe_allow_html=True)
 
 
+def _transaction_impact_section() -> None:
+    st.markdown('<div class="panel">', unsafe_allow_html=True)
+    st.markdown("## Transaction Impact")
+    st.caption("Compare a manual add/drop move against your latest optimizer snapshot.")
+
+    result = st.session_state.get("analysis_result")
+    if not result:
+        st.info("Run the optimizer once in Analysis Console to load the roster snapshot and available-player pool for this tool.")
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
+
+    section_tabs = st.tabs([section["title"] for section in result.sections])
+    for tab, section in zip(section_tabs, result.sections, strict=True):
+        with tab:
+            _render_transaction_impact(section)
+
+    st.markdown("</div>", unsafe_allow_html=True)
+
+
 def _render_section(section: dict[str, object], *, top_n: int) -> None:
     categories = section["categories"]
     lower_is_better = section.get("lower_is_better", ())
@@ -756,6 +781,162 @@ def _render_section(section: dict[str, object], *, top_n: int) -> None:
                 lower_is_better=lower_is_better,
             )
         )
+
+
+def _render_transaction_impact(section: dict[str, object]) -> None:
+    slug = str(section["slug"])
+    available_players = list(section["available_players"])
+    current_team_pool = list(section["current_team_pool"])
+
+    if not current_team_pool:
+        st.info("No current roster snapshot is available for this section yet.")
+        return
+    if not available_players:
+        st.info("No available free agents were found for this section.")
+        return
+
+    added_key = f"transaction_add_{slug}"
+    removed_key = f"transaction_remove_{slug}"
+    result_key = f"transaction_result_{slug}"
+
+    st.caption("Model a manual add/drop and see how it changes your per-category baseline scores.")
+    with st.form(f"transaction_form_{slug}", border=False):
+        add_col, drop_col = st.columns(2, gap="large")
+        with add_col:
+            st.selectbox(
+                "Unowned player",
+                options=[player.name for player in available_players],
+                index=None,
+                placeholder="Type to search free agents...",
+                key=added_key,
+                accept_new_options=True,
+            )
+        with drop_col:
+            st.selectbox(
+                "Owned player",
+                options=[player.name for player in sorted(current_team_pool, key=lambda player: player.name)],
+                index=None,
+                placeholder="Choose someone from your roster snapshot...",
+                key=removed_key,
+            )
+        submitted = st.form_submit_button("Analyze transaction", use_container_width=True)
+
+    if submitted:
+        added_player_name = st.session_state.get(added_key)
+        removed_player_name = st.session_state.get(removed_key)
+        if not added_player_name or not removed_player_name:
+            st.error("Choose both an unowned player and an owned player to analyze the swap.")
+        else:
+            try:
+                st.session_state[result_key] = analyze_transaction_impact(
+                    section,
+                    added_player_name=str(added_player_name),
+                    removed_player_name=str(removed_player_name),
+                )
+            except DataValidationError as exc:
+                st.error(str(exc))
+
+    result = st.session_state.get(result_key)
+    if result is None:
+        return
+
+    _render_transaction_result(section, result)
+
+
+def _render_transaction_result(section: dict[str, object], result: TransactionImpactResult) -> None:
+    categories = section["categories"]
+    lower_is_better = section.get("lower_is_better", ())
+    recommendation = _transaction_recommendation(result, categories)
+
+    st.markdown(
+        f"### {result.added_player_name} for {result.removed_player_name}"
+    )
+    verdict_fn = st.success if recommendation["decision"] == "Do It" else st.warning
+    verdict_fn(
+        f"{recommendation['decision']}: {recommendation['summary']}"
+    )
+
+    metric_cols = st.columns(3, gap="medium")
+    metric_cols[0].metric("Objective score delta", f"{result.score:+.4f}")
+    metric_cols[1].metric(
+        "Baseline total delta",
+        f"{sum(result.new_strength_scores.values()) - sum(result.current_strength_scores.values()):+.2f}",
+    )
+    metric_cols[2].metric(
+        "Weakest-category delta",
+        f"{min(result.new_strength_scores.values()) - min(result.current_strength_scores.values()):+.2f}",
+    )
+
+    st.markdown("### Per-category baseline score impact")
+    st.markdown(
+        format_baseline_score_comparison_markdown_table(
+            current_totals=result.current_totals,
+            candidate_totals=result.new_totals,
+            weights=section["weights"],
+            player_pool=section["player_pool"],
+            lineup_size=section["lineup_size"],
+            categories=categories,
+            lower_is_better=lower_is_better,
+        )
+    )
+    st.markdown("### Raw category delta")
+    delta_lines = [
+        "| Category | Delta |",
+        "| --- | --- |",
+        *[f"| {category} | {_format_transaction_delta(category, result.raw_deltas[category])} |" for category in categories],
+    ]
+    st.markdown("\n".join(delta_lines))
+    st.markdown("### Resulting lineup")
+    st.markdown(format_player_markdown_table(result.lineup_rows, categories))
+    if result.benched_names:
+        st.caption(f"Bench after swap: {', '.join(result.benched_names)}")
+
+
+def _format_transaction_delta(category: str, value: float) -> str:
+    if category in {"AVG", "ERA", "WHIP"}:
+        return f"{value:+.3f}"
+    return f"{value:+.1f}"
+
+
+def _transaction_recommendation(
+    result: TransactionImpactResult,
+    categories: tuple[str, ...],
+) -> dict[str, str]:
+    improved = [category for category in categories if result.strength_score_changes[category] > 0]
+    worsened = [category for category in categories if result.strength_score_changes[category] < 0]
+    flat = [category for category in categories if result.strength_score_changes[category] == 0]
+    baseline_total_delta = sum(result.new_strength_scores.values()) - sum(result.current_strength_scores.values())
+    weakest_delta = min(result.new_strength_scores.values()) - min(result.current_strength_scores.values())
+
+    if not worsened and baseline_total_delta > 0 and weakest_delta >= 0:
+        summary = (
+            "this swap improves or holds every category baseline score, which is the strongest signal that it raises your "
+            "week-over-week chance to compete across the full matchup."
+        )
+        return {"decision": "Do It", "summary": summary}
+
+    if baseline_total_delta > 0 and weakest_delta > 0 and len(improved) > len(worsened):
+        worsened_text = ", ".join(worsened[:3])
+        summary = (
+            f"it improves your overall category profile and raises the floor of your weakest category, even though it gives "
+            f"back some ground in {worsened_text}."
+        )
+        return {"decision": "Do It", "summary": summary}
+
+    if baseline_total_delta <= 0 or weakest_delta < 0:
+        worsened_text = ", ".join(worsened[:3]) if worsened else ", ".join(flat[:3]) or "multiple categories"
+        summary = (
+            f"it weakens your overall category outlook or lowers your weakest-category floor, so it likely hurts your "
+            f"week-over-week chances despite any gains elsewhere. Watch {worsened_text}."
+        )
+        return {"decision": "Don't Do It", "summary": summary}
+
+    worsened_text = ", ".join(worsened[:3]) if worsened else "your category floor"
+    summary = (
+        f"the gains are too mixed to clearly improve your full-category matchup odds, and the downside in {worsened_text} "
+        "makes this a pass."
+    )
+    return {"decision": "Don't Do It", "summary": summary}
 
 
 def _save_yaml_text(path: str, text: str, success_message: str) -> None:

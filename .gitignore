@@ -45,6 +45,7 @@ output/
 /pitcher_projections_*.tsv
 /watch_list_*.tsv
 /top_prospects.tsv
+/2026*
 
 # Keep intentional checked-in reference configs/examples
 !*.example

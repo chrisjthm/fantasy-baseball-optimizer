@@ -29,11 +29,13 @@ from fantasy_optimizer.load_data import (
     load_objective_config,
     load_pitcher_projections,
     load_roster_positions,
+    normalize_name,
     resolve_name,
 )
 from fantasy_optimizer.models import HITTER_CATEGORIES, PITCHER_CATEGORIES, PITCHER_NEGATIVE_CATEGORIES
-from fantasy_optimizer.objective import build_category_context, build_pitcher_category_context
+from fantasy_optimizer.objective import build_category_context, build_pitcher_category_context, score_lineup_change
 from fantasy_optimizer.optimize import (
+    compute_best_lineup_from_pool,
     build_candidate_pool,
     positional_bottlenecks,
     rank_one_player_replacements,
@@ -157,6 +159,21 @@ class AnalysisResult:
     exported_markdown_path: str | None
 
 
+@dataclass(frozen=True)
+class TransactionImpactResult:
+    added_player_name: str
+    removed_player_name: str
+    score: float
+    current_strength_scores: dict[str, float]
+    new_strength_scores: dict[str, float]
+    strength_score_changes: dict[str, float]
+    current_totals: dict[str, float]
+    new_totals: dict[str, float]
+    raw_deltas: dict[str, float]
+    lineup_rows: list[dict[str, float | str]]
+    benched_names: tuple[str, ...]
+
+
 def bootstrap_yahoo_login(request: RefreshRequest) -> None:
     config = load_yahoo_browser_config(request.config_path, request.overrides)
     wait_for_confirmation = bool(request.overrides.get("wait_for_confirmation", False))
@@ -230,6 +247,87 @@ def run_analysis(request: AnalysisRequest) -> AnalysisResult:
         markdown_report=markdown_report,
         exported_csv_paths=exported_csv_paths,
         exported_markdown_path=request.export_markdown,
+    )
+
+
+def analyze_transaction_impact(
+    section: dict[str, object],
+    *,
+    added_player_name: str,
+    removed_player_name: str,
+) -> TransactionImpactResult:
+    categories = tuple(section["categories"])
+    lower_is_better = tuple(section.get("lower_is_better", ()))
+    objective = section["objective"]
+    slots = list(section["slots"])
+    current_totals = dict(section["current_totals"])
+    current_strength_scores = dict(section["strength_scores"])
+    player_pool = list(section["player_pool"])
+    current_team_pool = list(section["current_team_pool"])
+    available_players = list(section["available_players"])
+
+    added_player = _find_player_by_name(available_players, added_player_name)
+    if added_player is None:
+        raise DataValidationError(f"{added_player_name} was not found in the available player pool for this section.")
+
+    removed_player = _find_player_by_name(current_team_pool, removed_player_name)
+    if removed_player is None:
+        raise DataValidationError(f"{removed_player_name} was not found on the current roster snapshot for this section.")
+
+    next_roster = [player for player in current_team_pool if player.normalized_name != removed_player.normalized_name]
+    next_roster.append(added_player)
+
+    if section["slug"] == "pitchers":
+        next_lineup, _ = find_best_pitcher_active_lineup(slots, next_roster, objective.weights, player_pool)
+        new_totals, _ = aggregate_pitcher_staff(next_roster, next_lineup, slots)
+        lineup_rows = pitcher_contribution_rows(next_lineup)
+    else:
+        next_lineup, _ = compute_best_lineup_from_pool(
+            slots,
+            next_roster,
+            current_totals,
+            objective,
+            section["category_context"],
+            categories=categories,
+            lower_is_better=lower_is_better,
+        )
+        new_totals = aggregate_lineup(next_lineup)
+        lineup_rows = player_contribution_rows(next_lineup)
+
+    score, raw_deltas = score_lineup_change(
+        current_totals,
+        new_totals,
+        objective,
+        section["category_context"],
+        categories=categories,
+        lower_is_better=lower_is_better,
+    )
+    new_strength_scores = build_strength_scores(
+        new_totals,
+        objective.weights,
+        player_pool,
+        section["lineup_size"],
+        categories=categories,
+        lower_is_better=lower_is_better,
+    )
+    strength_score_changes = {
+        category: new_strength_scores[category] - current_strength_scores[category] for category in categories
+    }
+    final_names = {entry.player.normalized_name for entry in next_lineup}
+    benched_names = tuple(player.name for player in next_roster if player.normalized_name not in final_names)
+
+    return TransactionImpactResult(
+        added_player_name=added_player.name,
+        removed_player_name=removed_player.name,
+        score=score,
+        current_strength_scores=current_strength_scores,
+        new_strength_scores=new_strength_scores,
+        strength_score_changes=strength_score_changes,
+        current_totals=current_totals,
+        new_totals=new_totals,
+        raw_deltas=raw_deltas,
+        lineup_rows=lineup_rows,
+        benched_names=benched_names,
     )
 
 
@@ -313,6 +411,11 @@ def _run_hitter_analysis(request: AnalysisRequest, aliases: dict[str, str], cand
         aggregate_fn=aggregate_lineup,
     )
     current_rows = player_contribution_rows(lineup_entries)
+    available_players = _available_players(
+        projected_players,
+        current_team_pool,
+        unavailable_names,
+    )
     category_summary = format_strengths_and_weaknesses(
         totals,
         objective.weights,
@@ -330,14 +433,18 @@ def _run_hitter_analysis(request: AnalysisRequest, aliases: dict[str, str], cand
     return {
         "slug": "hitters",
         "title": "Hitter Analysis",
+        "slots": slots,
         "categories": HITTER_CATEGORIES,
         "lower_is_better": (),
+        "objective": objective,
         "objective_mode": objective.mode,
         "current_totals": totals,
         "category_context": category_context,
         "weights": objective.weights,
         "player_pool": list(projected_players.values()),
         "lineup_size": len(lineup_entries),
+        "current_team_pool": current_team_pool,
+        "available_players": available_players,
         "current_lineup_rows": current_rows,
         "category_summary": category_summary,
         "strength_scores": strength_scores,
@@ -442,6 +549,11 @@ def _run_pitcher_analysis(request: AnalysisRequest, aliases: dict[str, str], can
     if best_roster_lineup:
         best_roster_totals, best_roster_usage = aggregate_pitcher_staff(current_team_pool, best_roster_lineup, slots)
     current_rows = pitcher_contribution_rows(lineup_entries)
+    available_players = _available_players(
+        projected_players,
+        current_team_pool,
+        unavailable_names,
+    )
     category_summary = format_strengths_and_weaknesses(
         totals,
         objective.weights,
@@ -461,14 +573,18 @@ def _run_pitcher_analysis(request: AnalysisRequest, aliases: dict[str, str], can
     return {
         "slug": "pitchers",
         "title": "Pitcher Analysis",
+        "slots": slots,
         "categories": PITCHER_CATEGORIES,
         "lower_is_better": PITCHER_NEGATIVE_CATEGORIES,
+        "objective": objective,
         "objective_mode": objective.mode,
         "current_totals": totals,
         "category_context": category_context,
         "weights": objective.weights,
         "player_pool": list(projected_players.values()),
         "lineup_size": usage.effective_lineup_size,
+        "current_team_pool": current_team_pool,
+        "available_players": available_players,
         "current_lineup_rows": current_rows,
         "category_summary": category_summary,
         "strength_scores": strength_scores,
@@ -602,6 +718,28 @@ def _resolve_current_team_pool(
         for bench_entry in bench_entries:
             current_team_names.add(bench_entry["normalized_name"])
     return [player for player in projected_players.values() if player.normalized_name in current_team_names]
+
+
+def _available_players(
+    projected_players: dict,
+    current_team_pool: list,
+    unavailable_names: set[str],
+) -> list:
+    current_team_names = {player.normalized_name for player in current_team_pool}
+    available = [
+        player
+        for player in projected_players.values()
+        if player.normalized_name not in current_team_names and player.normalized_name not in unavailable_names
+    ]
+    return sorted(available, key=lambda player: player.name)
+
+
+def _find_player_by_name(players: list, player_name: str):
+    normalized_target = normalize_name(player_name)
+    for player in players:
+        if player.normalized_name == normalized_target:
+            return player
+    return None
 
 
 def _validate_bench_entries(
