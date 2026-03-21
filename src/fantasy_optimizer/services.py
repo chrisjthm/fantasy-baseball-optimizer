@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import csv
 import io
 import logging
+import math
+import subprocess
+import sys
+import threading
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,7 +23,7 @@ from fantasy_optimizer.fangraphs_projections import (
     FangraphsProjectionConfig,
     refresh_fangraphs_projections,
 )
-from fantasy_optimizer.lineup import build_lineup, find_best_lineup
+from fantasy_optimizer.lineup import build_lineup, canonicalize_slot, find_best_lineup
 from fantasy_optimizer.load_data import (
     DataValidationError,
     load_candidate_filter_config,
@@ -161,8 +166,8 @@ class AnalysisResult:
 
 @dataclass(frozen=True)
 class TransactionImpactResult:
-    added_player_name: str
-    removed_player_name: str
+    added_player_names: tuple[str, ...]
+    removed_player_names: tuple[str, ...]
     score: float
     current_strength_scores: dict[str, float]
     new_strength_scores: dict[str, float]
@@ -174,9 +179,66 @@ class TransactionImpactResult:
     benched_names: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class TradeTargetCandidateResult:
+    candidate_name: str
+    candidate_team: str
+    candidate_positions: tuple[str, ...]
+    candidate_value_score: float
+    value_gap_pct: float
+    objective_score_delta: float
+    baseline_total_delta: float
+    weakest_category_delta: float
+    player_deltas: dict[str, float]
+    post_swap_strength_scores: dict[str, float]
+    transaction_result: TransactionImpactResult
+
+
+@dataclass(frozen=True)
+class TradeTargetDiscoveryResult:
+    selected_player_name: str
+    selected_player_team: str
+    selected_player_positions: tuple[str, ...]
+    selected_player_value_score: float
+    candidates: tuple[TradeTargetCandidateResult, ...]
+
+
+@dataclass(frozen=True)
+class WinWinTeamImpact:
+    team_name: str
+    objective_score_delta: float
+    baseline_total_delta: float
+    weakest_category_delta: float
+    transaction_result: TransactionImpactResult
+
+
+@dataclass(frozen=True)
+class WinWinTradeCandidateResult:
+    my_player_name: str
+    target_player_name: str
+    target_team_name: str
+    target_positions: tuple[str, ...]
+    value_gap_pct: float
+    my_team_impact: WinWinTeamImpact
+    opponent_team_impact: WinWinTeamImpact
+
+
+@dataclass(frozen=True)
+class WinWinTradeDiscoveryResult:
+    section_slug: str
+    ranking_mode_label: str
+    candidates: tuple[WinWinTradeCandidateResult, ...]
+
+
 def bootstrap_yahoo_login(request: RefreshRequest) -> None:
-    config = load_yahoo_browser_config(request.config_path, request.overrides)
     wait_for_confirmation = bool(request.overrides.get("wait_for_confirmation", False))
+    if not wait_for_confirmation:
+        if getattr(sys, "frozen", False):
+            _launch_bootstrap_thread(request)
+            return
+        _launch_bootstrap_helper(request)
+        return
+    config = load_yahoo_browser_config(request.config_path, request.overrides)
     bootstrap_yahoo_profile(config, wait_for_confirmation=wait_for_confirmation)
 
 
@@ -184,6 +246,41 @@ def refresh_yahoo_prereqs(request: RefreshRequest) -> RefreshResult:
     config = load_yahoo_browser_config(request.config_path, request.overrides)
     progress_callback = request.overrides.get("progress_callback")
     return RefreshResult(outputs=refresh_yahoo_data(config, progress_callback=progress_callback))
+
+
+def _launch_bootstrap_helper(request: RefreshRequest) -> None:
+    command = _bootstrap_helper_command(request.config_path)
+    subprocess.Popen(
+        command,
+        cwd=str(Path.cwd()),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _launch_bootstrap_thread(request: RefreshRequest) -> None:
+    config = load_yahoo_browser_config(request.config_path, request.overrides)
+    thread = threading.Thread(
+        target=bootstrap_yahoo_profile,
+        kwargs={"config": config, "wait_for_confirmation": True},
+        name="yahoo-bootstrap-login",
+        daemon=False,
+    )
+    thread.start()
+
+
+def _bootstrap_helper_command(config_path: str | None) -> list[str]:
+    if getattr(sys, "frozen", False):
+        executable = Path(sys.executable).resolve().parents[1] / "Frameworks" / "Python.framework" / "Versions" / "3.12" / "Python"
+        helper_script = Path(__file__).resolve().parents[2] / "Frameworks" / "yahoo_bootstrap_helper.py"
+        command = [str(executable), str(helper_script)]
+    else:
+        repo_root = Path(__file__).resolve().parents[2]
+        command = [sys.executable, str(repo_root / "yahoo_bootstrap_helper.py")]
+    if config_path:
+        command.extend(["--config", config_path])
+    return command
 
 
 def refresh_projection_prereqs(request: ProjectionRefreshRequest) -> RefreshResult:
@@ -250,11 +347,254 @@ def run_analysis(request: AnalysisRequest) -> AnalysisResult:
     )
 
 
+def build_transaction_snapshot(request: AnalysisRequest) -> AnalysisResult:
+    logging.basicConfig(level=getattr(logging, request.log_level.upper(), logging.WARNING))
+    aliases = load_name_aliases(request.aliases)
+    candidate_filters = load_candidate_filter_config(request.candidates)
+    sections = []
+
+    if request.analysis_mode in {"hitters", "combined"}:
+        _require_request_args(request, "hitters", "roster", "lineup", "weights")
+        sections.append(_run_hitter_analysis(request, aliases, candidate_filters, snapshot_only=True))
+    if request.analysis_mode in {"pitchers", "combined"}:
+        _require_pitcher_request_args(request)
+        sections.append(_run_pitcher_analysis(request, aliases, candidate_filters, snapshot_only=True))
+
+    return AnalysisResult(
+        sections=sections,
+        console_output="",
+        markdown_report=None,
+        exported_csv_paths=[],
+        exported_markdown_path=None,
+    )
+
+
+def discover_trade_targets(
+    section: dict[str, object],
+    *,
+    selected_player_name: str,
+    similarity_tolerance_pct: float = 15.0,
+    result_limit: int = 10,
+    like_for_like_only: bool = False,
+    prioritize_overall_team_fit: bool = False,
+) -> TradeTargetDiscoveryResult:
+    categories = tuple(section["categories"])
+    lower_is_better = tuple(section.get("lower_is_better", ()))
+    current_team_pool = list(section["current_team_pool"])
+    transaction_candidates = list(section.get("transaction_candidates", section["available_players"]))
+    selected_player = _find_player_by_name(current_team_pool, selected_player_name)
+    if selected_player is None:
+        raise DataValidationError(f"{selected_player_name} was not found on the current roster snapshot for this section.")
+
+    objective_weights = dict(section["weights"])
+    context = section["category_context"]
+    selected_value_score = _weighted_player_value_score(
+        selected_player,
+        objective_weights,
+        context,
+        categories=categories,
+        lower_is_better=lower_is_better,
+    )
+    current_team_names = {player.normalized_name for player in current_team_pool}
+    candidate_results: list[TradeTargetCandidateResult] = []
+
+    for candidate in transaction_candidates:
+        if candidate.normalized_name == selected_player.normalized_name:
+            continue
+        if candidate.normalized_name in current_team_names:
+            continue
+        if like_for_like_only and not _is_like_for_like_candidate(
+            section,
+            selected_player,
+            candidate,
+            slug=str(section["slug"]),
+        ):
+            continue
+        candidate_value_score = _weighted_player_value_score(
+            candidate,
+            objective_weights,
+            context,
+            categories=categories,
+            lower_is_better=lower_is_better,
+        )
+        value_gap_pct = _value_gap_pct(selected_value_score, candidate_value_score)
+        if value_gap_pct > similarity_tolerance_pct:
+            continue
+        try:
+            transaction_result = analyze_transaction_impact(
+                section,
+                added_player_name=candidate.name,
+                removed_player_name=selected_player.name,
+            )
+        except DataValidationError:
+            continue
+        baseline_total_delta = (
+            sum(transaction_result.new_strength_scores.values()) - sum(transaction_result.current_strength_scores.values())
+        )
+        weakest_category_delta = (
+            min(transaction_result.new_strength_scores.values()) - min(transaction_result.current_strength_scores.values())
+        )
+        candidate_results.append(
+            TradeTargetCandidateResult(
+                candidate_name=candidate.name,
+                candidate_team=candidate.team,
+                candidate_positions=tuple(candidate.eligible_positions),
+                candidate_value_score=candidate_value_score,
+                value_gap_pct=value_gap_pct,
+                objective_score_delta=transaction_result.score,
+                baseline_total_delta=baseline_total_delta,
+                weakest_category_delta=weakest_category_delta,
+                player_deltas={
+                    category: _player_category_value(candidate, category) - _player_category_value(selected_player, category)
+                    for category in categories
+                },
+                post_swap_strength_scores=dict(transaction_result.new_strength_scores),
+                transaction_result=transaction_result,
+            )
+        )
+
+    candidate_results.sort(
+        key=lambda result: _trade_target_sort_key(
+            result,
+            prioritize_overall_team_fit=prioritize_overall_team_fit,
+        ),
+        reverse=True,
+    )
+    return TradeTargetDiscoveryResult(
+        selected_player_name=selected_player.name,
+        selected_player_team=selected_player.team,
+        selected_player_positions=tuple(selected_player.eligible_positions),
+        selected_player_value_score=selected_value_score,
+        candidates=tuple(candidate_results[:result_limit]),
+    )
+
+
+def discover_win_win_trades(
+    section: dict[str, object],
+    *,
+    similarity_tolerance_pct: float = 15.0,
+    result_limit: int = 10,
+    like_for_like_only: bool = False,
+    prioritize_overall_team_fit: bool = False,
+) -> WinWinTradeDiscoveryResult:
+    categories = tuple(section["categories"])
+    lower_is_better = tuple(section.get("lower_is_better", ()))
+    current_team_pool = list(section["current_team_pool"])
+    if not current_team_pool:
+        raise DataValidationError("No current roster snapshot is available for this section.")
+
+    owner_by_name = dict(section.get("fantasy_owner_by_name", {}))
+    if not owner_by_name:
+        raise DataValidationError("Win-win trade discovery requires Owner Team data in the taken-player files.")
+    my_team_name = _infer_current_fantasy_team(section, owner_by_name)
+    if not my_team_name:
+        raise DataValidationError("Could not determine your fantasy team from the current roster snapshot.")
+
+    objective_weights = dict(section["weights"])
+    context = section["category_context"]
+    candidate_results: list[WinWinTradeCandidateResult] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for my_player in current_team_pool:
+        my_value_score = _weighted_player_value_score(
+            my_player,
+            objective_weights,
+            context,
+            categories=categories,
+            lower_is_better=lower_is_better,
+        )
+        for candidate in section.get("transaction_candidates", section["available_players"]):
+            if candidate.normalized_name == my_player.normalized_name:
+                continue
+            candidate_owner = owner_by_name.get(candidate.normalized_name, "").strip()
+            if not candidate_owner or normalize_name(candidate_owner) == normalize_name(my_team_name):
+                continue
+            if like_for_like_only and not _is_like_for_like_candidate(
+                section,
+                my_player,
+                candidate,
+                slug=str(section["slug"]),
+            ):
+                continue
+            pair_key = (my_player.normalized_name, candidate.normalized_name)
+            if pair_key in seen_pairs:
+                continue
+            candidate_value_score = _weighted_player_value_score(
+                candidate,
+                objective_weights,
+                context,
+                categories=categories,
+                lower_is_better=lower_is_better,
+            )
+            value_gap_pct = _value_gap_pct(my_value_score, candidate_value_score)
+            if value_gap_pct > similarity_tolerance_pct:
+                continue
+            try:
+                opponent_section = _build_team_section_snapshot(section, candidate_owner, owner_by_name)
+            except DataValidationError:
+                continue
+            if opponent_section is None:
+                continue
+            try:
+                my_result = analyze_transaction_impact(
+                    section,
+                    added_player_name=candidate.name,
+                    removed_player_name=my_player.name,
+                )
+                opponent_result = analyze_transaction_impact(
+                    opponent_section,
+                    added_player_name=my_player.name,
+                    removed_player_name=candidate.name,
+                )
+            except DataValidationError:
+                continue
+
+            my_impact = _win_win_team_impact(my_team_name, my_result)
+            opponent_impact = _win_win_team_impact(candidate_owner, opponent_result)
+            if not _is_win_win_trade(
+                my_impact,
+                opponent_impact,
+                prioritize_overall_team_fit=prioritize_overall_team_fit,
+            ):
+                continue
+
+            candidate_results.append(
+                WinWinTradeCandidateResult(
+                    my_player_name=my_player.name,
+                    target_player_name=candidate.name,
+                    target_team_name=candidate_owner,
+                    target_positions=tuple(candidate.eligible_positions),
+                    value_gap_pct=value_gap_pct,
+                    my_team_impact=my_impact,
+                    opponent_team_impact=opponent_impact,
+                )
+            )
+            seen_pairs.add(pair_key)
+
+    candidate_results.sort(
+        key=lambda result: _win_win_trade_sort_key(
+            result,
+            prioritize_overall_team_fit=prioritize_overall_team_fit,
+        ),
+        reverse=True,
+    )
+    ranking_mode_label = (
+        "Prioritize best overall fit" if prioritize_overall_team_fit else "Prioritize weakest category"
+    )
+    return WinWinTradeDiscoveryResult(
+        section_slug=str(section["slug"]),
+        ranking_mode_label=ranking_mode_label,
+        candidates=tuple(candidate_results[:result_limit]),
+    )
+
+
 def analyze_transaction_impact(
     section: dict[str, object],
     *,
-    added_player_name: str,
-    removed_player_name: str,
+    added_player_name: str | None = None,
+    removed_player_name: str | None = None,
+    added_player_names: list[str] | tuple[str, ...] | None = None,
+    removed_player_names: list[str] | tuple[str, ...] | None = None,
 ) -> TransactionImpactResult:
     categories = tuple(section["categories"])
     lower_is_better = tuple(section.get("lower_is_better", ()))
@@ -264,18 +604,35 @@ def analyze_transaction_impact(
     current_strength_scores = dict(section["strength_scores"])
     player_pool = list(section["player_pool"])
     current_team_pool = list(section["current_team_pool"])
-    available_players = list(section["available_players"])
+    transaction_candidates = list(section.get("transaction_candidates", section["available_players"]))
 
-    added_player = _find_player_by_name(available_players, added_player_name)
-    if added_player is None:
-        raise DataValidationError(f"{added_player_name} was not found in the available player pool for this section.")
+    added_names = _coerce_transaction_names(added_player_name, added_player_names)
+    removed_names = _coerce_transaction_names(removed_player_name, removed_player_names)
+    if len(added_names) != len(removed_names):
+        raise DataValidationError("Transaction Impact requires the same number of add and drop players.")
 
-    removed_player = _find_player_by_name(current_team_pool, removed_player_name)
-    if removed_player is None:
-        raise DataValidationError(f"{removed_player_name} was not found on the current roster snapshot for this section.")
+    overlapping_names = {normalize_name(name) for name in added_names} & {normalize_name(name) for name in removed_names}
+    if overlapping_names:
+        raise DataValidationError("Transaction Impact cannot add and drop the same player in a single comparison.")
 
-    next_roster = [player for player in current_team_pool if player.normalized_name != removed_player.normalized_name]
-    next_roster.append(added_player)
+    added_players = _resolve_transaction_players(
+        transaction_candidates,
+        added_names,
+        missing_message="was not found in the transaction candidate pool for this section.",
+    )
+    removed_players = _resolve_transaction_players(
+        current_team_pool,
+        removed_names,
+        missing_message="was not found on the current roster snapshot for this section.",
+    )
+
+    removed_normalized_names = {player.normalized_name for player in removed_players}
+    next_roster = [player for player in current_team_pool if player.normalized_name not in removed_normalized_names]
+    next_roster_names = {player.normalized_name for player in next_roster}
+    for player in added_players:
+        if player.normalized_name not in next_roster_names:
+            next_roster.append(player)
+            next_roster_names.add(player.normalized_name)
 
     if section["slug"] == "pitchers":
         next_lineup, _ = find_best_pitcher_active_lineup(slots, next_roster, objective.weights, player_pool)
@@ -317,8 +674,8 @@ def analyze_transaction_impact(
     benched_names = tuple(player.name for player in next_roster if player.normalized_name not in final_names)
 
     return TransactionImpactResult(
-        added_player_name=added_player.name,
-        removed_player_name=removed_player.name,
+        added_player_names=tuple(player.name for player in added_players),
+        removed_player_names=tuple(player.name for player in removed_players),
         score=score,
         current_strength_scores=current_strength_scores,
         new_strength_scores=new_strength_scores,
@@ -331,7 +688,13 @@ def analyze_transaction_impact(
     )
 
 
-def _run_hitter_analysis(request: AnalysisRequest, aliases: dict[str, str], candidate_filters) -> dict[str, object]:
+def _run_hitter_analysis(
+    request: AnalysisRequest,
+    aliases: dict[str, str],
+    candidate_filters,
+    *,
+    snapshot_only: bool = False,
+) -> dict[str, object]:
     roster_positions = load_roster_positions(request.roster, aliases)
     projected_players = load_hitter_projections(
         request.hitters,
@@ -360,39 +723,46 @@ def _run_hitter_analysis(request: AnalysisRequest, aliases: dict[str, str], cand
     category_context = build_category_context(list(projected_players.values()))
     rostered_names = load_name_list(request.current_team, aliases) if request.current_team else set()
     unavailable_names = load_name_list(request.taken_hitters, aliases) if request.taken_hitters else set()
+    ownership_rows = _load_owned_player_rows(request.taken_hitters, aliases) if request.taken_hitters else []
+    fantasy_owner_by_name = _fantasy_owner_by_name(ownership_rows)
     player_pool = "available" if request.available_only else request.player_pool
     if player_pool == "available" and not request.taken_hitters:
         raise DataValidationError("--player-pool available requires --taken-hitters so unavailable players can be filtered.")
 
-    candidate_pool = build_candidate_pool(
-        projected_players,
-        lineup_entries,
-        candidate_filters,
-        rostered_names,
-        excluded_names=unavailable_names if player_pool == "available" else set(),
-    )
-    one_player = rank_one_player_replacements(
-        slots,
-        lineup_entries,
-        candidate_pool,
-        totals,
-        objective,
-        category_context,
-        categories=HITTER_CATEGORIES,
-    )
     two_player = []
-    if request.include_two_player:
-        two_player = rank_two_player_replacements(
+    one_player = []
+    bottlenecks = []
+    best_roster_lineup = None
+    best_roster_totals = None
+    if not snapshot_only:
+        candidate_pool = build_candidate_pool(
+            projected_players,
+            lineup_entries,
+            candidate_filters,
+            rostered_names,
+            excluded_names=unavailable_names if player_pool == "available" else set(),
+        )
+        one_player = rank_one_player_replacements(
             slots,
             lineup_entries,
             candidate_pool,
             totals,
             objective,
             category_context,
-            candidate_pair_limit=request.two_player_limit,
             categories=HITTER_CATEGORIES,
         )
-    bottlenecks = positional_bottlenecks(slots, list(projected_players.values()))
+        if request.include_two_player:
+            two_player = rank_two_player_replacements(
+                slots,
+                lineup_entries,
+                candidate_pool,
+                totals,
+                objective,
+                category_context,
+                candidate_pair_limit=request.two_player_limit,
+                categories=HITTER_CATEGORIES,
+            )
+        bottlenecks = positional_bottlenecks(slots, list(projected_players.values()))
     current_team_pool = _resolve_current_team_pool(
         request.current_team,
         aliases,
@@ -400,21 +770,26 @@ def _run_hitter_analysis(request: AnalysisRequest, aliases: dict[str, str], cand
         lineup_entries,
         validated_bench,
     )
-    best_roster_lineup, best_roster_totals = _maybe_best_roster_lineup(
-        request.auto_best_lineup or bool(validated_bench),
-        current_team_pool,
-        slots,
-        objective.weights,
-        list(projected_players.values()),
-        categories=HITTER_CATEGORIES,
-        lineup_size=len(lineup_entries),
-        aggregate_fn=aggregate_lineup,
-    )
+    if not snapshot_only:
+        best_roster_lineup, best_roster_totals = _maybe_best_roster_lineup(
+            request.auto_best_lineup or bool(validated_bench),
+            current_team_pool,
+            slots,
+            objective.weights,
+            list(projected_players.values()),
+            categories=HITTER_CATEGORIES,
+            lineup_size=len(lineup_entries),
+            aggregate_fn=aggregate_lineup,
+        )
     current_rows = player_contribution_rows(lineup_entries)
     available_players = _available_players(
         projected_players,
         current_team_pool,
         unavailable_names,
+    )
+    transaction_candidates = _transaction_candidates(
+        projected_players,
+        current_team_pool,
     )
     category_summary = format_strengths_and_weaknesses(
         totals,
@@ -445,6 +820,9 @@ def _run_hitter_analysis(request: AnalysisRequest, aliases: dict[str, str], cand
         "lineup_size": len(lineup_entries),
         "current_team_pool": current_team_pool,
         "available_players": available_players,
+        "transaction_candidates": transaction_candidates,
+        "ownership_rows": ownership_rows,
+        "fantasy_owner_by_name": fantasy_owner_by_name,
         "current_lineup_rows": current_rows,
         "category_summary": category_summary,
         "strength_scores": strength_scores,
@@ -457,7 +835,13 @@ def _run_hitter_analysis(request: AnalysisRequest, aliases: dict[str, str], cand
     }
 
 
-def _run_pitcher_analysis(request: AnalysisRequest, aliases: dict[str, str], candidate_filters) -> dict[str, object]:
+def _run_pitcher_analysis(
+    request: AnalysisRequest,
+    aliases: dict[str, str],
+    candidate_filters,
+    *,
+    snapshot_only: bool = False,
+) -> dict[str, object]:
     roster_path = _resolve_shared_path(request.pitcher_roster, request.roster)
     lineup_path = _resolve_shared_path(request.pitcher_lineup, request.lineup)
     weights_path = _resolve_shared_path(request.pitcher_weights, request.weights)
@@ -484,42 +868,36 @@ def _run_pitcher_analysis(request: AnalysisRequest, aliases: dict[str, str], can
     rostered_names = {player.normalized_name for player in current_team_pool}
     totals, usage = aggregate_pitcher_staff(current_team_pool, lineup_entries, slots)
     unavailable_names = load_name_list(request.taken_pitchers, aliases) if request.taken_pitchers else set()
+    ownership_rows = _load_owned_player_rows(request.taken_pitchers, aliases) if request.taken_pitchers else []
+    fantasy_owner_by_name = _fantasy_owner_by_name(ownership_rows)
     player_pool = "available" if request.available_only else request.player_pool
     if player_pool == "available" and not request.taken_pitchers:
         raise DataValidationError("--player-pool available requires --taken-pitchers so unavailable pitchers can be filtered.")
 
-    candidate_pool = build_candidate_pool(
-        projected_players,
-        lineup_entries,
-        candidate_filters,
-        rostered_names,
-        excluded_names=unavailable_names if player_pool == "available" else set(),
-        sort_results=False,
-    )
-    candidate_pool = prune_pitcher_candidates(
-        candidate_pool,
-        sp_limit=request.pitcher_sp_limit,
-        rp_limit=request.pitcher_rp_limit,
-    )
-    drop_pool = prune_pitcher_drop_candidates(
-        current_team_pool,
-        sp_limit=request.pitcher_drop_sp_limit,
-        rp_limit=request.pitcher_drop_rp_limit,
-    )
-    one_player = rank_pitcher_one_player_replacements(
-        slots=slots,
-        current_roster_pool=current_team_pool,
-        current_active_lineup=lineup_entries,
-        candidates=candidate_pool,
-        baseline_totals=totals,
-        objective=objective,
-        context=category_context,
-        player_pool=list(projected_players.values()),
-        drop_pool=drop_pool,
-    )
     two_player = []
-    if request.include_two_player:
-        two_player = rank_pitcher_two_player_replacements(
+    one_player = []
+    bottlenecks = []
+    best_roster_lineup = None
+    if not snapshot_only:
+        candidate_pool = build_candidate_pool(
+            projected_players,
+            lineup_entries,
+            candidate_filters,
+            rostered_names,
+            excluded_names=unavailable_names if player_pool == "available" else set(),
+            sort_results=False,
+        )
+        candidate_pool = prune_pitcher_candidates(
+            candidate_pool,
+            sp_limit=request.pitcher_sp_limit,
+            rp_limit=request.pitcher_rp_limit,
+        )
+        drop_pool = prune_pitcher_drop_candidates(
+            current_team_pool,
+            sp_limit=request.pitcher_drop_sp_limit,
+            rp_limit=request.pitcher_drop_rp_limit,
+        )
+        one_player = rank_pitcher_one_player_replacements(
             slots=slots,
             current_roster_pool=current_team_pool,
             current_active_lineup=lineup_entries,
@@ -528,22 +906,34 @@ def _run_pitcher_analysis(request: AnalysisRequest, aliases: dict[str, str], can
             objective=objective,
             context=category_context,
             player_pool=list(projected_players.values()),
-            candidate_pair_limit=request.two_player_limit,
             drop_pool=drop_pool,
         )
-    bottlenecks = positional_bottlenecks(slots, list(projected_players.values()))
-    best_roster_lineup, _ = _maybe_best_roster_lineup(
-        request.auto_best_lineup or bool(validated_bench),
-        current_team_pool,
-        slots,
-        objective.weights,
-        list(projected_players.values()),
-        categories=PITCHER_CATEGORIES,
-        lineup_size=len(lineup_entries),
-        lower_is_better=PITCHER_NEGATIVE_CATEGORIES,
-        aggregate_fn=aggregate_pitcher_lineup,
-        lineup_finder=find_best_pitcher_active_lineup,
-    )
+        if request.include_two_player:
+            two_player = rank_pitcher_two_player_replacements(
+                slots=slots,
+                current_roster_pool=current_team_pool,
+                current_active_lineup=lineup_entries,
+                candidates=candidate_pool,
+                baseline_totals=totals,
+                objective=objective,
+                context=category_context,
+                player_pool=list(projected_players.values()),
+                candidate_pair_limit=request.two_player_limit,
+                drop_pool=drop_pool,
+            )
+        bottlenecks = positional_bottlenecks(slots, list(projected_players.values()))
+        best_roster_lineup, _ = _maybe_best_roster_lineup(
+            request.auto_best_lineup or bool(validated_bench),
+            current_team_pool,
+            slots,
+            objective.weights,
+            list(projected_players.values()),
+            categories=PITCHER_CATEGORIES,
+            lineup_size=len(lineup_entries),
+            lower_is_better=PITCHER_NEGATIVE_CATEGORIES,
+            aggregate_fn=aggregate_pitcher_lineup,
+            lineup_finder=find_best_pitcher_active_lineup,
+        )
     best_roster_totals = None
     best_roster_usage = None
     if best_roster_lineup:
@@ -553,6 +943,10 @@ def _run_pitcher_analysis(request: AnalysisRequest, aliases: dict[str, str], can
         projected_players,
         current_team_pool,
         unavailable_names,
+    )
+    transaction_candidates = _transaction_candidates(
+        projected_players,
+        current_team_pool,
     )
     category_summary = format_strengths_and_weaknesses(
         totals,
@@ -585,6 +979,9 @@ def _run_pitcher_analysis(request: AnalysisRequest, aliases: dict[str, str], can
         "lineup_size": usage.effective_lineup_size,
         "current_team_pool": current_team_pool,
         "available_players": available_players,
+        "transaction_candidates": transaction_candidates,
+        "ownership_rows": ownership_rows,
+        "fantasy_owner_by_name": fantasy_owner_by_name,
         "current_lineup_rows": current_rows,
         "category_summary": category_summary,
         "strength_scores": strength_scores,
@@ -734,12 +1131,304 @@ def _available_players(
     return sorted(available, key=lambda player: player.name)
 
 
+def _transaction_candidates(
+    projected_players: dict,
+    current_team_pool: list,
+) -> list:
+    del current_team_pool
+    return sorted(projected_players.values(), key=lambda player: player.name)
+
+
+def _load_owned_player_rows(path: str | None, aliases: dict[str, str]) -> list[dict[str, str]]:
+    if not path:
+        return []
+    file_path = Path(path)
+    delimiter = "\t" if file_path.suffix.lower() == ".tsv" else ","
+    with file_path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle, delimiter=delimiter)
+        rows = []
+        for row in reader:
+            player_name = (row.get("Player") or row.get("Name") or "").strip()
+            owner_team = (row.get("Owner Team") or "").strip()
+            if not player_name or not owner_team:
+                continue
+            rows.append(
+                {
+                    "player_name": player_name,
+                    "normalized_name": resolve_name(player_name, aliases),
+                    "positions": (row.get("Positions") or "").strip(),
+                    "owner_team": owner_team,
+                }
+            )
+    return rows
+
+
+def _fantasy_owner_by_name(rows: list[dict[str, str]]) -> dict[str, str]:
+    return {str(row["normalized_name"]): str(row["owner_team"]) for row in rows}
+
+
+def _infer_current_fantasy_team(section: dict[str, object], owner_by_name: dict[str, str]) -> str | None:
+    counts: dict[str, int] = {}
+    for player in section["current_team_pool"]:
+        owner_team = owner_by_name.get(player.normalized_name, "").strip()
+        if not owner_team:
+            continue
+        counts[owner_team] = counts.get(owner_team, 0) + 1
+    if not counts:
+        return None
+    return max(counts.items(), key=lambda item: item[1])[0]
+
+
+def _build_team_section_snapshot(
+    section: dict[str, object],
+    owner_team: str,
+    owner_by_name: dict[str, str],
+) -> dict[str, object] | None:
+    team_players = [
+        player
+        for player in section["player_pool"]
+        if normalize_name(owner_by_name.get(player.normalized_name, "")) == normalize_name(owner_team)
+    ]
+    if len(team_players) < len(section["slots"]):
+        return None
+
+    objective = section["objective"]
+    slots = list(section["slots"])
+    categories = tuple(section["categories"])
+    lower_is_better = tuple(section.get("lower_is_better", ()))
+    player_pool = list(section["player_pool"])
+
+    if section["slug"] == "pitchers":
+        current_lineup, _ = find_best_pitcher_active_lineup(slots, team_players, objective.weights, player_pool)
+        current_totals, usage = aggregate_pitcher_staff(team_players, current_lineup, slots)
+        current_rows = pitcher_contribution_rows(current_lineup)
+        lineup_size = usage.effective_lineup_size
+    else:
+        score_fn = lambda totals: sum(  # noqa: E731
+            build_strength_scores(
+                totals,
+                objective.weights,
+                player_pool,
+                len(slots),
+                categories=categories,
+                lower_is_better=lower_is_better,
+            ).values()
+        )
+        current_lineup, _ = find_best_lineup(slots, team_players, score_fn, aggregate_fn=aggregate_lineup)
+        current_totals = aggregate_lineup(current_lineup)
+        current_rows = player_contribution_rows(current_lineup)
+        lineup_size = len(current_lineup)
+
+    return {
+        "slug": section["slug"],
+        "title": section["title"],
+        "slots": slots,
+        "categories": categories,
+        "lower_is_better": lower_is_better,
+        "objective": objective,
+        "objective_mode": section["objective_mode"],
+        "current_totals": current_totals,
+        "category_context": section["category_context"],
+        "weights": objective.weights,
+        "player_pool": player_pool,
+        "lineup_size": lineup_size,
+        "current_team_pool": team_players,
+        "available_players": [],
+        "transaction_candidates": list(section.get("transaction_candidates", section["available_players"])),
+        "ownership_rows": list(section.get("ownership_rows", [])),
+        "fantasy_owner_by_name": owner_by_name,
+        "current_lineup_rows": current_rows,
+        "category_summary": "",
+        "strength_scores": build_strength_scores(
+            current_totals,
+            objective.weights,
+            player_pool,
+            lineup_size,
+            categories=categories,
+            lower_is_better=lower_is_better,
+        ),
+        "positional_bottlenecks": [],
+        "one_player": [],
+        "two_player": [],
+        "best_roster_lineup": None,
+        "best_roster_totals": None,
+        "best_roster_lineup_rows": None,
+        "fantasy_team_name": owner_team,
+    }
+
+
+def _win_win_team_impact(team_name: str, transaction_result: TransactionImpactResult) -> WinWinTeamImpact:
+    return WinWinTeamImpact(
+        team_name=team_name,
+        objective_score_delta=transaction_result.score,
+        baseline_total_delta=(
+            sum(transaction_result.new_strength_scores.values()) - sum(transaction_result.current_strength_scores.values())
+        ),
+        weakest_category_delta=(
+            min(transaction_result.new_strength_scores.values()) - min(transaction_result.current_strength_scores.values())
+        ),
+        transaction_result=transaction_result,
+    )
+
+
+def _selected_team_gain(team_impact: WinWinTeamImpact, *, prioritize_overall_team_fit: bool) -> float:
+    return team_impact.baseline_total_delta if prioritize_overall_team_fit else team_impact.weakest_category_delta
+
+
+def _is_win_win_trade(
+    my_impact: WinWinTeamImpact,
+    opponent_impact: WinWinTeamImpact,
+    *,
+    prioritize_overall_team_fit: bool,
+) -> bool:
+    return (
+        _selected_team_gain(my_impact, prioritize_overall_team_fit=prioritize_overall_team_fit) > 0.0
+        and _selected_team_gain(opponent_impact, prioritize_overall_team_fit=prioritize_overall_team_fit) > 0.0
+        and my_impact.objective_score_delta >= 0.0
+        and opponent_impact.objective_score_delta >= 0.0
+    )
+
+
+def _win_win_trade_sort_key(
+    result: WinWinTradeCandidateResult,
+    *,
+    prioritize_overall_team_fit: bool,
+) -> tuple[float, float, float, float]:
+    my_gain = _selected_team_gain(result.my_team_impact, prioritize_overall_team_fit=prioritize_overall_team_fit)
+    opponent_gain = _selected_team_gain(result.opponent_team_impact, prioritize_overall_team_fit=prioritize_overall_team_fit)
+    return (
+        min(my_gain, opponent_gain),
+        my_gain + opponent_gain,
+        result.my_team_impact.objective_score_delta + result.opponent_team_impact.objective_score_delta,
+        -result.value_gap_pct,
+    )
+
+
+def _weighted_player_value_score(
+    player,
+    weights: dict[str, float],
+    context,
+    *,
+    categories: tuple[str, ...],
+    lower_is_better: tuple[str, ...],
+) -> float:
+    score = 0.0
+    for category in categories:
+        value = _player_category_value(player, category)
+        denominator = _category_denominator(context.std_dev[category], category)
+        direction = -1.0 if category in lower_is_better else 1.0
+        z_score = ((value - context.mean[category]) / denominator) * direction
+        score += z_score * weights.get(category, 1.0)
+    return score
+
+
+def _player_category_value(player, category: str) -> float:
+    if category == "AVG":
+        ab = getattr(player, "ab", 0.0)
+        return (player.hits / ab) if ab else 0.0
+    if category == "ERA":
+        ip = getattr(player, "ip", 0.0)
+        return (9.0 * player.earned_runs / ip) if ip else 0.0
+    if category == "WHIP":
+        ip = getattr(player, "ip", 0.0)
+        return (player.baserunners / ip) if ip else 0.0
+    return player.stats.get(category, 0.0)
+
+
+def _category_denominator(std_dev: float, category: str) -> float:
+    if category in {"AVG", "ERA", "WHIP"}:
+        return max(std_dev, 0.001)
+    return std_dev or 1.0
+
+
+def _value_gap_pct(selected_score: float, candidate_score: float) -> float:
+    denominator = max(abs(selected_score), 0.001)
+    return abs(candidate_score - selected_score) / denominator * 100.0
+
+
+def _trade_target_sort_key(
+    result: TradeTargetCandidateResult,
+    *,
+    prioritize_overall_team_fit: bool,
+) -> tuple[float, float, float, float]:
+    if prioritize_overall_team_fit:
+        return (
+            result.baseline_total_delta,
+            result.weakest_category_delta,
+            result.objective_score_delta,
+            -result.value_gap_pct,
+        )
+    return (
+        result.weakest_category_delta,
+        result.baseline_total_delta,
+        result.objective_score_delta,
+        -result.value_gap_pct,
+    )
+
+
+def _is_like_for_like_candidate(section: dict[str, object], selected_player, candidate, *, slug: str) -> bool:
+    if slug == "pitchers":
+        selected_role = _selected_pitcher_trade_role(section, selected_player)
+        if selected_role == "SP":
+            return "SP" in candidate.eligible_positions
+        if selected_role == "RP":
+            return "RP" in candidate.eligible_positions
+        if selected_role == "P":
+            return any(role in {"SP", "RP", "P"} for role in candidate.eligible_positions)
+        return bool(set(selected_player.eligible_positions) & set(candidate.eligible_positions))
+    return bool(set(selected_player.eligible_positions) & set(candidate.eligible_positions))
+
+
+def _selected_pitcher_trade_role(section: dict[str, object], selected_player) -> str | None:
+    for row in section.get("current_lineup_rows", ()):
+        if normalize_name(str(row.get("player", ""))) != selected_player.normalized_name:
+            continue
+        slot = canonicalize_slot(str(row.get("slot", "")))
+        if slot in {"SP", "RP", "P"}:
+            return slot
+    selected_roles = {position for position in selected_player.eligible_positions if position in {"SP", "RP", "P"}}
+    if "SP" in selected_roles and "RP" not in selected_roles:
+        return "SP"
+    if "RP" in selected_roles and "SP" not in selected_roles:
+        return "RP"
+    if "P" in selected_roles:
+        return "P"
+    return None
+
+
 def _find_player_by_name(players: list, player_name: str):
     normalized_target = normalize_name(player_name)
     for player in players:
         if player.normalized_name == normalized_target:
             return player
     return None
+
+
+def _coerce_transaction_names(
+    single_name: str | None,
+    multiple_names: list[str] | tuple[str, ...] | None,
+) -> tuple[str, ...]:
+    if multiple_names is not None:
+        names = tuple(str(name).strip() for name in multiple_names if str(name).strip())
+    elif single_name is not None and str(single_name).strip():
+        names = (str(single_name).strip(),)
+    else:
+        names = ()
+    if not names:
+        raise DataValidationError("Transaction Impact requires at least one add player and one drop player.")
+    if len({normalize_name(name) for name in names}) != len(names):
+        raise DataValidationError("Transaction Impact does not allow duplicate players on the same side of the swap.")
+    return names
+
+
+def _resolve_transaction_players(players: list, names: tuple[str, ...], *, missing_message: str) -> list:
+    resolved = []
+    for name in names:
+        player = _find_player_by_name(players, name)
+        if player is None:
+            raise DataValidationError(f"{name} {missing_message}")
+        resolved.append(player)
+    return resolved
 
 
 def _validate_bench_entries(

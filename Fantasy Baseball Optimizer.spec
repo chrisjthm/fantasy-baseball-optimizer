@@ -3,11 +3,13 @@ from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('app.py', '.'), ('config', 'config'), ('league_settings.tsv', '.')]
+datas = [('src/fantasy_optimizer', 'fantasy_optimizer'), ('app.py', '.'), ('yahoo_bootstrap_helper.py', '.'), ('config', 'config'), ('league_settings.tsv', '.')]
 binaries = []
-hiddenimports = []
+hiddenimports = ['html', 'html.parser', 'html.entities']
 datas += collect_data_files('fantasy_optimizer')
 hiddenimports += collect_submodules('fantasy_optimizer')
+tmp_ret = collect_all('fantasy_optimizer')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('streamlit')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('playwright')

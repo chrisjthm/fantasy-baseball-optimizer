@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import argparse
 import tkinter as tk
+from pathlib import Path
 from tkinter import messagebox, ttk
+import sys
+
+SOURCE_PATH = Path(__file__).resolve().parent / "src"
+if SOURCE_PATH.exists():
+    sys.path.insert(0, str(SOURCE_PATH))
 
 from fantasy_optimizer.desktop_runtime import (
     DEFAULT_STREAMLIT_PORT,
@@ -117,6 +123,8 @@ class DesktopLauncher:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Fantasy Baseball Optimizer macOS desktop launcher.")
     parser.add_argument("--desktop-server", action="store_true", help="Internal mode used by the desktop launcher to run the local Streamlit server.")
+    parser.add_argument("--bootstrap-yahoo-login", action="store_true", help="Internal mode used by the app to open the dedicated Yahoo login browser.")
+    parser.add_argument("--config", default=None, help="Optional Yahoo browser config path for internal bootstrap helpers.")
     parser.add_argument("--runtime-root", default=None, help="Optional override for the desktop runtime root.")
     parser.add_argument("--port", type=int, default=DEFAULT_STREAMLIT_PORT, help="Local port for the managed Streamlit server.")
     return parser
@@ -125,6 +133,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     paths = build_desktop_paths(args.runtime_root)
+    if args.bootstrap_yahoo_login:
+        from fantasy_optimizer.services import RefreshRequest, bootstrap_yahoo_login as run_bootstrap_yahoo_login
+
+        run_bootstrap_yahoo_login(
+            RefreshRequest(
+                config_path=args.config,
+                overrides={"wait_for_confirmation": True},
+            )
+        )
+        return 0
     if args.desktop_server:
         seed_runtime_files(paths)
         serve_streamlit_app(paths, port=args.port)

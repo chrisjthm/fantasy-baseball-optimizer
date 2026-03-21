@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import csv
-import subprocess
+import threading
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -208,16 +208,21 @@ def bootstrap_yahoo_profile(config: YahooBrowserConfig, *, session_factory=None,
         raise DataValidationError(f"Unsupported browser family for v1: {config.browser_family}")
 
     if not wait_for_confirmation:
-        _launch_detached_browser_for_login(config)
+        _launch_detached_browser_for_login(config, session_factory=session_factory)
         return
 
     session_factory = session_factory or PlaywrightYahooSession
     with _build_session(session_factory, config, None, require_authenticated=False) as session:
         session.open_login_ready_page()
         if wait_for_confirmation:
-            input(
-                "Log into Yahoo in the opened dedicated browser profile, then press Enter here to continue..."
-            )
+            if sys.stdin is not None and sys.stdin.isatty():
+                input(
+                    "Log into Yahoo in the opened dedicated browser profile, then press Enter here to continue..."
+                )
+            else:
+                wait_until_closed = getattr(session, "wait_until_closed", None)
+                if callable(wait_until_closed):
+                    wait_until_closed()
 
 
 def build_league_home_url(league_id: str) -> str:
@@ -316,6 +321,9 @@ class PlaywrightYahooSession:
         self._page.goto(build_league_home_url(self.config.league_id), wait_until="domcontentloaded")
         self._page.bring_to_front()
 
+    def wait_until_closed(self) -> None:
+        self._context.wait_for_event("close")
+
     def fetch_text(self, url: str, *, headers: dict[str, str] | None = None) -> str:
         result = self._fetch(url, headers=headers)
         if result.status >= 400:
@@ -411,40 +419,19 @@ def _build_session(session_factory, config: YahooBrowserConfig, progress_callbac
         return session_factory(config)
 
 
-def _launch_detached_browser_for_login(config: YahooBrowserConfig) -> None:
-    executable = _browser_executable_path(config)
-    if executable is None:
-        raise YahooSessionError(
-            "Could not locate a supported Chromium browser executable for Yahoo bootstrap. "
-            "Please install Google Chrome or set browser.channel to a supported Chromium variant."
-        )
-
-    command = [
-        str(executable),
-        f"--user-data-dir={Path(config.user_data_dir).expanduser()}",
-    ]
-    if config.profile_directory:
-        command.append(f"--profile-directory={config.profile_directory}")
-    command.append(build_league_home_url(config.league_id))
-    subprocess.Popen(
-        command,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
+def _launch_detached_browser_for_login(config: YahooBrowserConfig, *, session_factory=None) -> None:
+    thread = threading.Thread(
+        target=_run_background_login_session,
+        args=(config, session_factory or PlaywrightYahooSession),
+        name="yahoo-bootstrap-login",
+        daemon=True,
     )
+    thread.start()
 
 
-def _browser_executable_path(config: YahooBrowserConfig) -> Path | None:
-    channel = (config.browser_channel or "chrome").strip().lower()
-    candidates: list[Path] = []
-    if sys.platform == "darwin":
-        if channel == "chrome":
-            candidates.append(Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
-        elif channel == "chromium":
-            candidates.append(Path("/Applications/Chromium.app/Contents/MacOS/Chromium"))
-        elif channel == "chrome-beta":
-            candidates.append(Path("/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta"))
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-    return None
+def _run_background_login_session(config: YahooBrowserConfig, session_factory) -> None:
+    with _build_session(session_factory, config, None, require_authenticated=False) as session:
+        session.open_login_ready_page()
+        wait_until_closed = getattr(session, "wait_until_closed", None)
+        if callable(wait_until_closed):
+            wait_until_closed()

@@ -181,7 +181,7 @@ def test_bootstrap_yahoo_profile_uses_dedicated_profile_path(tmp_path, monkeypat
     assert calls["opened"] is True
 
 
-def test_bootstrap_yahoo_profile_launches_detached_browser_when_not_waiting(tmp_path, monkeypatch):
+def test_bootstrap_yahoo_profile_waits_for_close_without_tty(tmp_path, monkeypatch):
     profile_dir = tmp_path / "optimizer-profile"
     config = YahooBrowserConfig(
         browser_family="chromium",
@@ -208,24 +208,83 @@ def test_bootstrap_yahoo_profile_launches_detached_browser_when_not_waiting(tmp_
     )
     calls = {}
 
-    monkeypatch.setattr(
-        "fantasy_optimizer.yahoo_browser._browser_executable_path",
-        lambda _config: Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    class FakeSession:
+        def __init__(self, passed_config):
+            calls["config"] = passed_config
+
+        def __enter__(self):
+            calls["entered"] = True
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            calls["exited"] = True
+
+        def open_login_ready_page(self):
+            calls["opened"] = True
+
+        def wait_until_closed(self):
+            calls["waited_for_close"] = True
+
+    class FakeStdin:
+        @staticmethod
+        def isatty():
+            return False
+
+    monkeypatch.setattr("fantasy_optimizer.yahoo_browser.sys.stdin", FakeStdin())
+
+    bootstrap_yahoo_profile(config, session_factory=FakeSession)
+
+    assert calls["opened"] is True
+    assert calls["waited_for_close"] is True
+
+
+def test_bootstrap_yahoo_profile_launches_background_session_when_not_waiting(tmp_path, monkeypatch):
+    profile_dir = tmp_path / "optimizer-profile"
+    config = YahooBrowserConfig(
+        browser_family="chromium",
+        browser_channel="chrome",
+        user_data_dir=str(profile_dir),
+        profile_directory=None,
+        league_id="1225",
+        league_key=None,
+        team_name=None,
+        page_size=25,
+        max_pages=5,
+        verify_ssl=True,
+        headless=False,
+        eligibility_output=str(tmp_path / "eligibility.tsv"),
+        taken_batters_output=str(tmp_path / "batters.tsv"),
+        taken_pitchers_output=str(tmp_path / "pitchers.tsv"),
+        lineup_output=None,
+        league_settings_path="league_settings.tsv",
+        objective_path="config/objective.yaml",
+        hitter_projections_path="hitter_projections_thebatx.tsv",
+        pitcher_projections_path="pitcher_projections_atc.tsv",
+        aliases_path=None,
+        startup_timeout_ms=5000,
     )
+    calls = {}
 
-    def fake_popen(command, **kwargs):
-        calls["command"] = command
-        calls["kwargs"] = kwargs
-        return object()
+    class FakeThread:
+        def __init__(self, *, target, args, name, daemon):
+            calls["target"] = target
+            calls["args"] = args
+            calls["name"] = name
+            calls["daemon"] = daemon
 
-    monkeypatch.setattr("fantasy_optimizer.yahoo_browser.subprocess.Popen", fake_popen)
+        def start(self):
+            calls["started"] = True
+
+    monkeypatch.setattr("fantasy_optimizer.yahoo_browser.threading.Thread", FakeThread)
 
     bootstrap_yahoo_profile(config, wait_for_confirmation=False)
 
     assert profile_dir.exists()
-    assert calls["command"][0].endswith("Google Chrome")
-    assert any(str(profile_dir) in part for part in calls["command"])
-    assert calls["command"][-1].endswith("/b1/1225")
+    assert calls["target"].__name__ == "_run_background_login_session"
+    assert calls["args"][0] == config
+    assert calls["name"] == "yahoo-bootstrap-login"
+    assert calls["daemon"] is True
+    assert calls["started"] is True
 
 
 def test_refresh_yahoo_data_fails_fast_when_profile_needs_login(tmp_path):

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
+
+SOURCE_PATH = Path(__file__).resolve().parent / "src"
+if SOURCE_PATH.exists():
+    sys.path.insert(0, str(SOURCE_PATH))
 
 import streamlit as st
 import yaml
@@ -20,9 +25,13 @@ from fantasy_optimizer.services import (
     LineupGenerationRequest,
     ProjectionRefreshRequest,
     RefreshRequest,
+    TradeTargetDiscoveryResult,
     TransactionImpactResult,
     analyze_transaction_impact,
     bootstrap_yahoo_login,
+    build_transaction_snapshot,
+    discover_trade_targets,
+    discover_win_win_trades,
     generate_lineup_from_team,
     refresh_projection_prereqs,
     refresh_yahoo_prereqs,
@@ -65,6 +74,14 @@ def main() -> None:
     st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
 
     _transaction_impact_section()
+
+    st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
+
+    _trade_target_discovery_section()
+
+    st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
+
+    _win_win_trade_discovery_section()
 
     st.markdown('<div class="section-divider"></div>', unsafe_allow_html=True)
 
@@ -365,6 +382,7 @@ def _initialize_state() -> None:
             yahoo_config.get("yahoo", {}).get("team_name", "") if isinstance(yahoo_config.get("yahoo"), dict) else ""
         )
     st.session_state.setdefault("analysis_result", None)
+    st.session_state.setdefault("transaction_snapshot_result", None)
     st.session_state.setdefault("refresh_result", None)
     st.session_state.setdefault("projection_refresh_result", None)
     st.session_state.setdefault("fangraphs_headless", False)
@@ -653,19 +671,130 @@ def _analysis_section() -> None:
 def _transaction_impact_section() -> None:
     st.markdown('<div class="panel">', unsafe_allow_html=True)
     st.markdown("## Transaction Impact")
-    st.caption("Compare a manual add/drop move against your latest optimizer snapshot.")
+    st.caption("Compare a manual add/drop move against the current local roster snapshot.")
 
-    result = st.session_state.get("analysis_result")
+    result = st.session_state.get("analysis_result") or st.session_state.get("transaction_snapshot_result")
     if not result:
-        st.info("Run the optimizer once in Analysis Console to load the roster snapshot and available-player pool for this tool.")
+        st.info("Load a transaction snapshot from the current local files to use this tool, even if Analysis Console has not been run yet.")
+        snapshot_result = _run_with_feedback(
+            "Transaction snapshot loaded.",
+            lambda: build_transaction_snapshot(_transaction_snapshot_request()),
+        ) if st.button("Load Transaction Snapshot", use_container_width=True) else None
+        if snapshot_result is not None:
+            st.session_state["transaction_snapshot_result"] = snapshot_result
+            st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
         return
+
+    if st.session_state.get("transaction_snapshot_result") is not None:
+        if st.button("Refresh Transaction Snapshot", key="refresh_transaction_snapshot", use_container_width=True):
+            snapshot_result = _run_with_feedback(
+                "Transaction snapshot refreshed.",
+                lambda: build_transaction_snapshot(_transaction_snapshot_request()),
+            )
+            if snapshot_result is not None:
+                st.session_state["transaction_snapshot_result"] = snapshot_result
+                result = snapshot_result
 
     section_tabs = st.tabs([section["title"] for section in result.sections])
     for tab, section in zip(section_tabs, result.sections, strict=True):
         with tab:
             _render_transaction_impact(section)
 
+    st.markdown("</div>", unsafe_allow_html=True)
+
+
+def _transaction_snapshot_request() -> AnalysisRequest:
+    return AnalysisRequest(
+        analysis_mode="combined",
+        hitters="hitter_projections_thebatx.tsv",
+        roster="yahoo_position_eligibility.tsv",
+        lineup=LINEUP_CONFIG_PATH,
+        weights=OBJECTIVE_CONFIG_PATH,
+        pitchers="pitcher_projections_atc.tsv",
+        taken_hitters="all_taken_batters.tsv",
+        taken_pitchers="all_taken_pitchers.tsv",
+        player_pool="all",
+        top_n=3,
+        include_two_player=False,
+        pitcher_sp_limit=18,
+        pitcher_rp_limit=10,
+        pitcher_drop_sp_limit=6,
+        pitcher_drop_rp_limit=4,
+    )
+
+
+def _trade_target_discovery_section() -> None:
+    st.markdown('<div class="panel">', unsafe_allow_html=True)
+    st.markdown("## Trade Target Discovery")
+    st.caption("Find similarly valued one-for-one trade targets whose category mix improves your team shape.")
+
+    result = st.session_state.get("analysis_result") or st.session_state.get("transaction_snapshot_result")
+    if not result:
+        st.info("Load a lightweight roster snapshot from the current local files to search for trade targets.")
+        snapshot_result = _run_with_feedback(
+            "Trade target snapshot loaded.",
+            lambda: build_transaction_snapshot(_transaction_snapshot_request()),
+        ) if st.button("Load Trade Target Snapshot", use_container_width=True) else None
+        if snapshot_result is not None:
+            st.session_state["transaction_snapshot_result"] = snapshot_result
+            st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
+
+    if st.session_state.get("transaction_snapshot_result") is not None:
+        if st.button("Refresh Trade Target Snapshot", key="refresh_trade_target_snapshot", use_container_width=True):
+            snapshot_result = _run_with_feedback(
+                "Trade target snapshot refreshed.",
+                lambda: build_transaction_snapshot(_transaction_snapshot_request()),
+            )
+            if snapshot_result is not None:
+                st.session_state["transaction_snapshot_result"] = snapshot_result
+                result = snapshot_result
+
+    section_tabs = st.tabs([section["title"] for section in result.sections])
+    for tab, section in zip(section_tabs, result.sections, strict=True):
+        with tab:
+            _render_trade_target_discovery(section)
+
+    st.markdown("</div>", unsafe_allow_html=True)
+
+
+def _win_win_trade_discovery_section() -> None:
+    st.markdown('<div class="panel">', unsafe_allow_html=True)
+    st.markdown("## Win-Win Trade Discovery")
+    st.caption("Search one-for-one trades that improve both teams under the selected ranking mode.")
+
+    snapshot_result = st.session_state.get("analysis_result") or st.session_state.get("transaction_snapshot_result")
+    if not snapshot_result:
+        st.info("Load a lightweight roster snapshot from the current local files to search for win-win trades.")
+        loaded_snapshot = _run_with_feedback(
+            "Win-win trade snapshot loaded.",
+            lambda: build_transaction_snapshot(_transaction_snapshot_request()),
+        ) if st.button("Load Win-Win Snapshot", use_container_width=True) else None
+        if loaded_snapshot is not None:
+            st.session_state["transaction_snapshot_result"] = loaded_snapshot
+            st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
+        return
+
+    if st.session_state.get("transaction_snapshot_result") is not None:
+        if st.button("Refresh Win-Win Snapshot", key="refresh_win_win_snapshot", use_container_width=True):
+            refreshed_snapshot = _run_with_feedback(
+                "Win-win trade snapshot refreshed.",
+                lambda: build_transaction_snapshot(_transaction_snapshot_request()),
+            )
+            if refreshed_snapshot is not None:
+                st.session_state["transaction_snapshot_result"] = refreshed_snapshot
+                snapshot_result = refreshed_snapshot
+
+    section_options = {str(section["title"]): section for section in snapshot_result.sections}
+    selected_title = st.selectbox(
+        "Section",
+        options=tuple(section_options.keys()),
+        key="win_win_section_title",
+    )
+    _render_win_win_trade_discovery(section_options[selected_title])
     st.markdown("</div>", unsafe_allow_html=True)
 
 
@@ -785,53 +914,73 @@ def _render_section(section: dict[str, object], *, top_n: int) -> None:
 
 def _render_transaction_impact(section: dict[str, object]) -> None:
     slug = str(section["slug"])
-    available_players = list(section["available_players"])
+    transaction_candidates = list(section.get("transaction_candidates", section["available_players"]))
     current_team_pool = list(section["current_team_pool"])
 
     if not current_team_pool:
         st.info("No current roster snapshot is available for this section yet.")
         return
-    if not available_players:
-        st.info("No available free agents were found for this section.")
+    if not transaction_candidates:
+        st.info("No transaction candidates were found for this section.")
         return
 
-    added_key = f"transaction_add_{slug}"
-    removed_key = f"transaction_remove_{slug}"
+    count_key = f"transaction_count_{slug}"
     result_key = f"transaction_result_{slug}"
+    pair_count = int(st.session_state.get(count_key, 1))
+    st.session_state.setdefault(count_key, pair_count)
 
-    st.caption("Model a manual add/drop and see how it changes your per-category baseline scores.")
+    st.caption("Model a manual add/drop using free agents, opponents' players, or your own bench/current roster.")
+    control_left, control_right = st.columns([1, 1], gap="medium")
+    with control_left:
+        if st.button("Add More", key=f"transaction_add_more_{slug}", use_container_width=True):
+            st.session_state[count_key] = pair_count + 1
+            st.rerun()
+    with control_right:
+        if pair_count > 1 and st.button("Remove Last Pair", key=f"transaction_remove_pair_{slug}", use_container_width=True):
+            st.session_state[count_key] = pair_count - 1
+            st.rerun()
+
     with st.form(f"transaction_form_{slug}", border=False):
-        add_col, drop_col = st.columns(2, gap="large")
-        with add_col:
-            st.selectbox(
-                "Unowned player",
-                options=[player.name for player in available_players],
-                index=None,
-                placeholder="Type to search free agents...",
-                key=added_key,
-                accept_new_options=True,
-            )
-        with drop_col:
-            st.selectbox(
-                "Owned player",
-                options=[player.name for player in sorted(current_team_pool, key=lambda player: player.name)],
-                index=None,
-                placeholder="Choose someone from your roster snapshot...",
-                key=removed_key,
-            )
+        for index in range(pair_count):
+            add_col, drop_col = st.columns(2, gap="large")
+            add_key = f"transaction_add_{slug}_{index}"
+            removed_key = f"transaction_remove_{slug}_{index}"
+            with add_col:
+                st.selectbox(
+                    f"Add player {index + 1}",
+                    options=[player.name for player in transaction_candidates],
+                    index=None,
+                    placeholder="Type to search free agents, opponents' players, or your own bench...",
+                    key=add_key,
+                    accept_new_options=True,
+                )
+            with drop_col:
+                st.selectbox(
+                    f"Owned player {index + 1}",
+                    options=[player.name for player in sorted(current_team_pool, key=lambda player: player.name)],
+                    index=None,
+                    placeholder="Choose someone from your roster snapshot...",
+                    key=removed_key,
+                )
         submitted = st.form_submit_button("Analyze transaction", use_container_width=True)
 
     if submitted:
-        added_player_name = st.session_state.get(added_key)
-        removed_player_name = st.session_state.get(removed_key)
-        if not added_player_name or not removed_player_name:
-            st.error("Choose both an unowned player and an owned player to analyze the swap.")
+        added_player_names = [
+            str(st.session_state.get(f"transaction_add_{slug}_{index}", "")).strip()
+            for index in range(pair_count)
+        ]
+        removed_player_names = [
+            str(st.session_state.get(f"transaction_remove_{slug}_{index}", "")).strip()
+            for index in range(pair_count)
+        ]
+        if any(not name for name in added_player_names) or any(not name for name in removed_player_names):
+            st.error("Choose an add player and a drop player for each swap row before analyzing.")
         else:
             try:
                 st.session_state[result_key] = analyze_transaction_impact(
                     section,
-                    added_player_name=str(added_player_name),
-                    removed_player_name=str(removed_player_name),
+                    added_player_names=added_player_names,
+                    removed_player_names=removed_player_names,
                 )
             except DataValidationError as exc:
                 st.error(str(exc))
@@ -847,9 +996,11 @@ def _render_transaction_result(section: dict[str, object], result: TransactionIm
     categories = section["categories"]
     lower_is_better = section.get("lower_is_better", ())
     recommendation = _transaction_recommendation(result, categories)
+    added_text = ", ".join(result.added_player_names)
+    removed_text = ", ".join(result.removed_player_names)
 
     st.markdown(
-        f"### {result.added_player_name} for {result.removed_player_name}"
+        f"### {added_text} for {removed_text}"
     )
     verdict_fn = st.success if recommendation["decision"] == "Do It" else st.warning
     verdict_fn(
@@ -890,6 +1041,342 @@ def _render_transaction_result(section: dict[str, object], result: TransactionIm
     st.markdown(format_player_markdown_table(result.lineup_rows, categories))
     if result.benched_names:
         st.caption(f"Bench after swap: {', '.join(result.benched_names)}")
+
+
+def _render_trade_target_discovery(section: dict[str, object]) -> None:
+    slug = str(section["slug"])
+    current_team_pool = sorted(list(section["current_team_pool"]), key=lambda player: player.name)
+    if not current_team_pool:
+        st.info("No current roster snapshot is available for this section yet.")
+        return
+
+    selected_key = f"trade_target_selected_{slug}"
+    tolerance_key = f"trade_target_tolerance_{slug}"
+    limit_key = f"trade_target_limit_{slug}"
+    like_for_like_key = f"trade_target_like_for_like_{slug}"
+    ranking_mode_key = f"trade_target_ranking_mode_{slug}"
+    result_key = f"trade_target_result_{slug}"
+
+    with st.form(f"trade_target_form_{slug}", border=False):
+        control_left, control_mid, control_right = st.columns(3, gap="large")
+        with control_left:
+            st.selectbox(
+                "My player",
+                options=[player.name for player in current_team_pool],
+                index=None,
+                placeholder="Choose a player from your roster snapshot...",
+                key=selected_key,
+            )
+        with control_mid:
+            st.slider(
+                "Similarity tolerance (%)",
+                min_value=5,
+                max_value=40,
+                value=int(st.session_state.get(tolerance_key, 15)),
+                key=tolerance_key,
+            )
+            st.checkbox(
+                "Like-for-like only",
+                value=bool(st.session_state.get(like_for_like_key, False)),
+                key=like_for_like_key,
+                help="When enabled, limit targets to players with matching role/position shape.",
+            )
+            st.selectbox(
+                "Ranking mode",
+                options=("Prioritize weakest category", "Prioritize best overall fit"),
+                index=0
+                if st.session_state.get(ranking_mode_key, "Prioritize weakest category")
+                == "Prioritize weakest category"
+                else 1,
+                key=ranking_mode_key,
+                help="Choose whether trade targets should rank by weakest-category improvement or overall team improvement first.",
+            )
+        with control_right:
+            st.number_input(
+                "Result count",
+                min_value=3,
+                max_value=25,
+                value=int(st.session_state.get(limit_key, 10)),
+                step=1,
+                key=limit_key,
+            )
+        submitted = st.form_submit_button("Find Trade Targets", use_container_width=True)
+
+    if submitted:
+        selected_player_name = str(st.session_state.get(selected_key, "")).strip()
+        if not selected_player_name:
+            st.error("Choose one of your players before searching for trade targets.")
+        else:
+            try:
+                st.session_state[result_key] = discover_trade_targets(
+                    section,
+                    selected_player_name=selected_player_name,
+                    similarity_tolerance_pct=float(st.session_state.get(tolerance_key, 15)),
+                    result_limit=int(st.session_state.get(limit_key, 10)),
+                    like_for_like_only=bool(st.session_state.get(like_for_like_key, False)),
+                    prioritize_overall_team_fit=(
+                        st.session_state.get(ranking_mode_key, "Prioritize weakest category")
+                        == "Prioritize best overall fit"
+                    ),
+                )
+            except DataValidationError as exc:
+                st.error(str(exc))
+
+    result = st.session_state.get(result_key)
+    if result is None:
+        return
+
+    _render_trade_target_result(section, result)
+
+
+def _render_trade_target_result(section: dict[str, object], result: TradeTargetDiscoveryResult) -> None:
+    positions = ", ".join(result.selected_player_positions)
+    st.markdown(f"### {result.selected_player_name}")
+    st.caption(
+        f"{result.selected_player_team} | {positions or 'No positions'} | weighted value score {result.selected_player_value_score:+.2f}"
+    )
+
+    if not result.candidates:
+        st.info("No similar-value trade targets were found at the current tolerance.")
+        return
+
+    rows = [
+        "| Rank | Target | Team | Positions | Value Gap | Obj Delta | Baseline Total | Weakest Delta |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for index, candidate in enumerate(result.candidates, start=1):
+        rows.append(
+            f"| {index} | {candidate.candidate_name} | {candidate.candidate_team} | {', '.join(candidate.candidate_positions)} | "
+            f"{candidate.value_gap_pct:.1f}% | {candidate.objective_score_delta:+.4f} | "
+            f"{candidate.baseline_total_delta:+.2f} | {candidate.weakest_category_delta:+.2f} |"
+        )
+    st.markdown("### Ranked targets")
+    st.markdown("\n".join(rows))
+
+    for index, candidate in enumerate(result.candidates, start=1):
+        with st.expander(f"{index}. {candidate.candidate_name}", expanded=index == 1):
+            swap_result = candidate.transaction_result
+            recommendation = _transaction_recommendation(swap_result, section["categories"])
+            supporting_move = _trade_target_supporting_move_summary(
+                section,
+                swap_result,
+                selected_player_name=result.selected_player_name,
+            )
+            st.markdown(f"#### {candidate.candidate_name} for {result.selected_player_name}")
+            verdict_fn = st.success if recommendation["decision"] == "Do It" else st.warning
+            verdict_fn(f"{recommendation['decision']}: {recommendation['summary']}")
+            if supporting_move:
+                st.info(supporting_move)
+            metric_cols = st.columns(4, gap="medium")
+            metric_cols[0].metric("Value gap", f"{candidate.value_gap_pct:.1f}%")
+            metric_cols[1].metric("Objective score delta", f"{candidate.objective_score_delta:+.4f}")
+            metric_cols[2].metric("Baseline total delta", f"{candidate.baseline_total_delta:+.2f}")
+            metric_cols[3].metric("Weakest-category delta", f"{candidate.weakest_category_delta:+.2f}")
+            st.markdown("### Per-category player delta")
+            delta_lines = [
+                "| Category | Delta |",
+                "| --- | --- |",
+                *[
+                    f"| {category} | {_format_transaction_delta(category, candidate.player_deltas[category])} |"
+                    for category in section["categories"]
+                ],
+            ]
+            st.markdown("\n".join(delta_lines))
+            st.markdown("### Per-category baseline score impact")
+            st.markdown(
+                format_baseline_score_comparison_markdown_table(
+                    current_totals=swap_result.current_totals,
+                    candidate_totals=swap_result.new_totals,
+                    weights=section["weights"],
+                    player_pool=section["player_pool"],
+                    lineup_size=section["lineup_size"],
+                    categories=section["categories"],
+                    lower_is_better=section.get("lower_is_better", ()),
+                )
+            )
+            st.markdown("### Resulting lineup")
+            st.markdown(format_player_markdown_table(swap_result.lineup_rows, section["categories"]))
+            if swap_result.benched_names:
+                st.caption(f"Bench after swap: {', '.join(swap_result.benched_names)}")
+
+
+def _render_win_win_trade_discovery(section: dict[str, object]) -> None:
+    slug = str(section["slug"])
+    tolerance_key = f"win_win_tolerance_{slug}"
+    limit_key = f"win_win_limit_{slug}"
+    like_for_like_key = f"win_win_like_for_like_{slug}"
+    ranking_mode_key = f"win_win_ranking_mode_{slug}"
+    result_key = f"win_win_result_{slug}"
+
+    with st.form(f"win_win_form_{slug}", border=False):
+        control_left, control_mid, control_right = st.columns(3, gap="large")
+        with control_left:
+            st.markdown("Search across your current roster for one-for-one trades that improve both teams.")
+        with control_mid:
+            st.slider(
+                "Similarity tolerance (%)",
+                min_value=5,
+                max_value=40,
+                value=int(st.session_state.get(tolerance_key, 15)),
+                key=tolerance_key,
+            )
+            st.checkbox(
+                "Like-for-like only",
+                value=bool(st.session_state.get(like_for_like_key, False)),
+                key=like_for_like_key,
+                help="When enabled, limit targets to players with matching role or position shape.",
+            )
+            st.selectbox(
+                "Ranking mode",
+                options=("Prioritize weakest category", "Prioritize best overall fit"),
+                index=0
+                if st.session_state.get(ranking_mode_key, "Prioritize weakest category")
+                == "Prioritize weakest category"
+                else 1,
+                key=ranking_mode_key,
+            )
+        with control_right:
+            st.number_input(
+                "Result count",
+                min_value=3,
+                max_value=25,
+                value=int(st.session_state.get(limit_key, 10)),
+                step=1,
+                key=limit_key,
+            )
+        submitted = st.form_submit_button("Find Win-Win Trades", use_container_width=True)
+
+    if submitted:
+        try:
+            st.session_state[result_key] = discover_win_win_trades(
+                section,
+                similarity_tolerance_pct=float(st.session_state.get(tolerance_key, 15)),
+                result_limit=int(st.session_state.get(limit_key, 10)),
+                like_for_like_only=bool(st.session_state.get(like_for_like_key, False)),
+                prioritize_overall_team_fit=(
+                    st.session_state.get(ranking_mode_key, "Prioritize weakest category")
+                    == "Prioritize best overall fit"
+                ),
+            )
+        except DataValidationError as exc:
+            st.error(str(exc))
+
+    result = st.session_state.get(result_key)
+    if result is None:
+        return
+
+    _render_win_win_trade_result(section, result)
+
+
+def _render_win_win_trade_result(section: dict[str, object], result) -> None:
+    st.caption(f"Ranking mode: {result.ranking_mode_label}")
+    if not result.candidates:
+        st.info("No win-win trades were found at the current settings.")
+        return
+
+    rows = [
+        "| Rank | Your Player | Target | Team | Value Gap | Your Baseline | Their Baseline | Your Weakest | Their Weakest |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for index, candidate in enumerate(result.candidates, start=1):
+        rows.append(
+            f"| {index} | {candidate.my_player_name} | {candidate.target_player_name} | {candidate.target_team_name} | "
+            f"{candidate.value_gap_pct:.1f}% | {candidate.my_team_impact.baseline_total_delta:+.2f} | "
+            f"{candidate.opponent_team_impact.baseline_total_delta:+.2f} | "
+            f"{candidate.my_team_impact.weakest_category_delta:+.2f} | {candidate.opponent_team_impact.weakest_category_delta:+.2f} |"
+        )
+    st.markdown("### Ranked win-win trades")
+    st.markdown("\n".join(rows))
+
+    for index, candidate in enumerate(result.candidates, start=1):
+        with st.expander(f"{index}. {candidate.my_player_name} for {candidate.target_player_name}", expanded=index == 1):
+            metric_cols = st.columns(4, gap="medium")
+            metric_cols[0].metric("Value gap", f"{candidate.value_gap_pct:.1f}%")
+            metric_cols[1].metric("Your objective", f"{candidate.my_team_impact.objective_score_delta:+.4f}")
+            metric_cols[2].metric("Their objective", f"{candidate.opponent_team_impact.objective_score_delta:+.4f}")
+            metric_cols[3].metric(
+                "Combined baseline",
+                f"{candidate.my_team_impact.baseline_total_delta + candidate.opponent_team_impact.baseline_total_delta:+.2f}",
+            )
+
+            your_col, their_col = st.columns(2, gap="large")
+            with your_col:
+                st.markdown("### Your side")
+                st.markdown(
+                    format_baseline_score_comparison_markdown_table(
+                        current_totals=candidate.my_team_impact.transaction_result.current_totals,
+                        candidate_totals=candidate.my_team_impact.transaction_result.new_totals,
+                        weights=section["weights"],
+                        player_pool=section["player_pool"],
+                        lineup_size=section["lineup_size"],
+                        categories=section["categories"],
+                        lower_is_better=section.get("lower_is_better", ()),
+                    )
+                )
+                st.markdown(
+                    format_player_markdown_table(
+                        candidate.my_team_impact.transaction_result.lineup_rows,
+                        section["categories"],
+                    )
+                )
+            with their_col:
+                st.markdown(f"### {candidate.target_team_name}")
+                st.markdown(
+                    format_baseline_score_comparison_markdown_table(
+                        current_totals=candidate.opponent_team_impact.transaction_result.current_totals,
+                        candidate_totals=candidate.opponent_team_impact.transaction_result.new_totals,
+                        weights=section["weights"],
+                        player_pool=section["player_pool"],
+                        lineup_size=section["lineup_size"],
+                        categories=section["categories"],
+                        lower_is_better=section.get("lower_is_better", ()),
+                    )
+                )
+                st.markdown(
+                    format_player_markdown_table(
+                        candidate.opponent_team_impact.transaction_result.lineup_rows,
+                        section["categories"],
+                    )
+                )
+
+
+def _trade_target_supporting_move_summary(
+    section: dict[str, object],
+    result: TransactionImpactResult,
+    *,
+    selected_player_name: str,
+) -> str | None:
+    current_active_names = {str(row["player"]) for row in section.get("current_lineup_rows", [])}
+    new_active_names = {str(row["player"]) for row in result.lineup_rows}
+    added_names = set(result.added_player_names)
+    removed_names = set(result.removed_player_names)
+
+    promoted_names = sorted(
+        name
+        for name in (new_active_names - current_active_names)
+        if name not in added_names
+    )
+    displaced_names = sorted(
+        name
+        for name in (current_active_names - new_active_names)
+        if name not in removed_names
+    )
+
+    if not promoted_names and not displaced_names:
+        return None
+
+    parts: list[str] = []
+    if promoted_names:
+        promoted_text = ", ".join(promoted_names)
+        parts.append(f"{promoted_text} moves into the active lineup")
+    if displaced_names:
+        displaced_text = ", ".join(displaced_names)
+        parts.append(f"{displaced_text} loses an active spot")
+
+    explanation = "Supporting move: " + "; ".join(parts) + "."
+    if promoted_names and selected_player_name not in promoted_names:
+        explanation += f" This is why swapping out {selected_player_name} can still improve your overall category shape."
+    return explanation
 
 
 def _format_transaction_delta(category: str, value: float) -> str:
